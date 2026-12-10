@@ -2,14 +2,20 @@ import {sendableSteps, receiveTransaction} from 'prosemirror-collab';
 import {Step} from '@tiptap/pm/transform';
 import {paintCursors} from '../../editor/web-apps/apps/richtexteditor/peer-cursors';
 import {documentAPI} from './rich-api';
+import {loadCurrentUser} from './im-bridge';
 
 // The server orders batches. ProseMirror maps unsent local steps and the selection
 // over each remote batch, including changes that arrive while a request is in flight.
 export function connectDocument({editor, id, client, version, onMeta, onStatus, onOnline, onConflict}) {
   const pendingMeta = {};
   const controller = new AbortController();
-  let nickname = '访客·'+client.slice(0,4), lastPeers = '';
-  try { nickname = localStorage.getItem('magicdoc.collab.nickname')?.trim().slice(0,24) || nickname; } catch {}
+  // Collaborators are always signed-in Jiying users; cursors show their account name.
+  let nickname = '', lastPeers = '';
+  loadCurrentUser(controller.signal).then(user => {
+    if (controller.signal.aborted) return;
+    const value = String(user?.name || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 24);
+    if (value) nickname = value;
+  }).catch(() => {});
   let timer, running, retry, halted = false;
   function dirty() {
     return !!sendableSteps(editor.state) || Object.keys(pendingMeta).length > 0;
@@ -45,7 +51,7 @@ export function connectDocument({editor, id, client, version, onMeta, onStatus, 
           version++;
         }
         retry = null;
-        onMeta({name:result.name, icon:result.icon, ...pendingMeta});
+        onMeta({name:result.name, icon:result.icon, updatedAt:result.updatedAt, ...pendingMeta});
         onOnline(result.online);
         if (version === result.version) {
           const signature = JSON.stringify([version,result.peers]);
@@ -64,7 +70,7 @@ export function connectDocument({editor, id, client, version, onMeta, onStatus, 
         else location.reload();
       } else {
         if (error.status === 413 || error.status === 400) retry = null;
-        onStatus(error.status === 413 ? '文档过大，未保存' : dirty() ? '未保存' : '连接中断，正在重连');
+        onStatus(error.status === 413 ? '文档过大，未保存' : dirty() ? '未保存' : '正在重连');
       }
       return false;
     } finally {
@@ -82,7 +88,7 @@ export function connectDocument({editor, id, client, version, onMeta, onStatus, 
     flush, dirty,
     changed(meta) {
       Object.assign(pendingMeta, meta);
-      onStatus('正在保存…');
+      onStatus('正在保存');
       schedule(120);
     },
     destroy() {clearTimeout(timer);controller.abort()},

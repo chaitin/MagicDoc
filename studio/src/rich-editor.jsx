@@ -1,20 +1,32 @@
 import {DocumentOpening} from './document-opening';
 import React, {useEffect, useRef, useState} from 'react';
 import {Editor, Extension} from '@tiptap/core';
+import {Plugin, PluginKey} from '@tiptap/pm/state';
+import {Decoration, DecorationSet} from '@tiptap/pm/view';
 import {collab} from 'prosemirror-collab';
 import {peerCursors} from '../../editor/web-apps/apps/richtexteditor/peer-cursors';
 import {newClientID} from './client-id';
 import {connectDocument} from './rich-sync';
-import {UserRound, Clock3, Download, FileInput, Copy, Pencil, Eye, Check, ChevronDown, Search, X, FileText} from 'lucide-react';
+import {UserRound, Clock3, Copy, ChevronDown, ChevronUp, Search, X, FileText} from 'lucide-react';
 import {extensions} from '../../editor/web-apps/apps/richtexteditor/schema';
 import {backgrounds,marginMm} from '../../editor/web-apps/apps/richtexteditor/document-menu';
 import {TableTools} from '../../editor/web-apps/apps/richtexteditor/table-tools';
 import {RichToolbar} from '../../editor/web-apps/apps/richtexteditor/toolbar';
 import {DocumentHeader} from './document-header';
-import {Action, Popup, PRODUCT_NAME} from './ui';
-import {documentAPI, importDocument, newDocument} from './rich-api';
-import {fileURL, meta, update} from './files';
+import {Action, PRODUCT_NAME} from './ui';
+import {documentAPI, newDocument} from './rich-api';
+import {fileNode, fileURL, meta, showTemplates, update} from './files';
 import './rich-editor.css';
+
+const findKey = new PluginKey('richFindHighlight');
+const findHighlight = new Plugin({
+  key: findKey,
+  state:{
+    init:()=>DecorationSet.empty,
+    apply:(tr, previous)=>tr.getMeta(findKey) ?? previous.map(tr.mapping, tr.doc),
+  },
+  props:{decorations:state=>findKey.getState(state)},
+});
 
 export default function RichEditor({id, notify}) {
   const [initial,setInitial] = useState(null), [error,setError] = useState('');
@@ -28,10 +40,11 @@ export default function RichEditor({id, notify}) {
 }
 
 function Document({id, initial, notify}) {
-  const canvas = useRef(null), titleInput = useRef(null), importInput = useRef(null);
+  const canvas = useRef(null), titleInput = useRef(null);
   const [editor,setEditor] = useState(null), [,render] = useState(0);
   const [name,setName] = useState(initial.name), [icon,setIcon] = useState(initial.icon);
-  const [iconOpen,setIconOpen] = useState(false), [readOnly,setReadOnly] = useState(false), [insertOpen,setInsertOpen] = useState(false);
+  const [insertOpen,setInsertOpen] = useState(false);
+  const readOnly = false;
   const [status,setStatus] = useState('已保存'), [conflict,setConflict] = useState(false), [titleFocus,setTitleFocus] = useState(false);
   const [templatesClosed,setTemplatesClosed]=useState(false),[templateQuery,setTemplateQuery]=useState(''),[loadingTemplate,setLoadingTemplate]=useState(false);
   async function useTemplate(key,label){
@@ -47,22 +60,30 @@ function Document({id, initial, notify}) {
       if(!draft.current.name)rename(label);
     } catch(e){notify(e.message)}finally{setLoadingTemplate(false)}
   }
-  const [finding,setFinding] = useState(false), [query,setQuery] = useState('');
+  const [finding,setFinding] = useState(false), [query,setQuery] = useState(''), [hitIndex,setHitIndex] = useState(-1);
   const draft = useRef({name:initial.name,icon:initial.icon,content:initial.content});
   const sync = useRef(null), leaving = useRef(false);
   const [online,setOnline] = useState(1);
+  // Show who created the document (recorded server-side), not whoever is viewing it.
+  const author = typeof initial.creator==='string' && initial.creator.trim() ? initial.creator.trim() : '';
+  const [updatedAt,setUpdatedAt] = useState(initial.updatedAt);
   const fileKey = 'rich:'+id;
   const [view,setView]=useState(()=>({width:'standard',background:'#ffffff',title:true,outline:false,...meta()[fileKey]?.readingView}));
-  const [stats,setStats]=useState(null);
+  const [stats,setStats]=useState({chars:0,words:0});
   function changeView(patch){
     const next={...view,...patch};setView(next);update(fileKey,{readingView:next});
   }
-  function changeMode(read){setReadOnly(read);editor?.setEditable(!read)}
-  function count(){
-    const text=editor.getText({blockSeparator:'\n'}),chars=Array.from(text.replace(/\s/gu,'')).length;
-    const words=Array.from(new Intl.Segmenter('zh',{granularity:'word'}).segment(text)).filter(s=>s.isWordLike).length;
-    setStats({chars,words});
-  }
+  // Always-on word count in the footer; debounced so large documents stay responsive while typing.
+  const doc=editor?.state.doc;
+  useEffect(()=>{
+    if(!editor||editor.isDestroyed)return;
+    const timer=setTimeout(()=>{
+      const text=editor.getText({blockSeparator:'\n'}),chars=Array.from(text.replace(/\s/gu,'')).length;
+      const words=Array.from(new Intl.Segmenter('zh',{granularity:'word'}).segment(text)).filter(s=>s.isWordLike).length;
+      setStats(old=>old.chars===chars&&old.words===words?old:{chars,words});
+    },300);
+    return ()=>clearTimeout(timer);
+  },[editor,doc]);
   function flush() { return sync.current?.flush(); }
   function edit(changes) {
     Object.assign(draft.current, changes);
@@ -71,7 +92,7 @@ function Document({id, initial, notify}) {
   function rename(value) {setName(value);edit({name:value})}
   useEffect(()=>{
     const client=newClientID();
-    const collaboration=Extension.create({name:"documentCollaboration",addProseMirrorPlugins:()=>[collab({clientID:client}),peerCursors]});
+    const collaboration=Extension.create({name:"documentCollaboration",addProseMirrorPlugins:()=>[collab({clientID:client}),peerCursors,findHighlight]});
     const instance=new Editor({element:canvas.current,extensions:[...extensions,collaboration],content:initial.content,
       editorProps:{attributes:{role:'textbox','aria-label':'文档正文','aria-multiline':'true'},
         handleKeyDown(view,e){if(view.editable && e.key==='/' && !e.metaKey && !e.ctrlKey && !view.state.selection.$from.parent.type.spec.code && !view.state.selection.$from.parent.content.size && !e.isComposing){e.preventDefault();setInsertOpen('caret');return true}return false}},
@@ -80,7 +101,7 @@ function Document({id, initial, notify}) {
         if(!transaction.getMeta('remoteSync'))sync.current?.changed();
       }});
     sync.current=connectDocument({editor:instance,id,client,version:initial.version,
-      onMeta:({name,icon})=>{Object.assign(draft.current,{name,icon});setName(name);setIcon(icon)},
+      onMeta:({name,icon,updatedAt})=>{Object.assign(draft.current,{name,icon});setName(name);setIcon(icon);if(updatedAt)setUpdatedAt(updatedAt)},
       onStatus:setStatus,onOnline:setOnline,onConflict:()=>{setConflict(true);setStatus('版本冲突')}});
     setEditor(instance);
     update(fileKey,{opened:Date.now()});
@@ -102,22 +123,44 @@ function Document({id, initial, notify}) {
   }
   async function copy() {
     try {
-      const d=draft.current,key=await newDocument((d.name||'无标题文档').slice(0,155)+' 副本',d.content,d.icon);
+      const d=draft.current,key=await newDocument((d.name||'无标题文档').slice(0,155)+' 副本',d.content,d.icon,await fileNode(fileKey));
       leaving.current=true;location.assign(fileURL(key));
     } catch(e){notify(e.message)}
   }
-  function findNext(){
+  const findHits=[];
+  if(finding && editor && query){
+    const needle=query.toLowerCase();
+    editor.state.doc.descendants((node,pos)=>{
+      if(!node.isText)return;
+      const text=node.text.toLowerCase();
+      let at=text.indexOf(needle);
+      while(at>=0){findHits.push(pos+at);at=text.indexOf(needle,at+needle.length)}
+    });
+  }
+  const activeHit=findHits.length&&hitIndex>=0&&hitIndex<findHits.length?hitIndex:-1;
+  useEffect(()=>{
+    if(!editor||editor.isDestroyed)return;
+    const marks=finding&&query&&findHits.length
+      ? findHits.map((pos,i)=>Decoration.inline(pos,pos+query.length,{class:i===activeHit?'rich-find-match rich-find-current':'rich-find-match'}))
+      : [];
+    editor.view.dispatch(editor.state.tr.setMeta(findKey,DecorationSet.create(editor.state.doc,marks)).setMeta('addToHistory',false));
+  },[editor,finding,query,activeHit,findHits.length]);
+  useEffect(()=>{setHitIndex(finding&&query&&findHits.length?0:-1)},[finding,query]);
+  function closeFind(){setFinding(false);editor?.commands.focus()}
+  function findMatch(step=1){
     if (!editor||!query) return;
-    const hits=[];
-    editor.state.doc.descendants((node,pos)=>{if(node.isText){let at=node.text.indexOf(query);while(at>=0){hits.push(pos+at);at=node.text.indexOf(query,at+query.length)}}});
-    if(!hits.length){notify('未找到匹配文字');return}
-    const from=hits.find(pos=>pos>=editor.state.selection.to)??hits[0];
-    editor.chain().focus().setTextSelection({from,to:from+query.length}).scrollIntoView().run();
+    if(!findHits.length){notify('未找到匹配文字');return}
+    const idx=activeHit<0?(step>0?0:findHits.length-1):(activeHit+step+findHits.length)%findHits.length;
+    setHitIndex(idx);
+    const from=findHits[idx];
+    editor.chain().setTextSelection({from,to:from+query.length}).scrollIntoView().run();
   }
   const title=name||'无标题文档';
-  const time=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(initial.created));
-  const modeMenu=<Popup align="end" className="word-popover word-mode-list" trigger={<button className="doc-share" aria-label="文档模式">{readOnly?<Eye size={14}/>:<Pencil size={14}/>} {readOnly?'阅读':'编辑'}<ChevronDown size={12}/></button>}>
-    {[[false,'编辑',Pencil],[true,'阅读',Eye]].map(([read,label,Icon])=><Action key={label} onClick={()=>changeMode(read)}><Icon/>{label}{readOnly===read&&<Check className="mode-check"/>}</Action>)}</Popup>;
+  const stamp=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+  const createdAt=new Date(initial.created).getTime();
+  const edited=Number.isFinite(updatedAt)&&updatedAt-createdAt>60000;
+  const time=edited?stamp.format(new Date(updatedAt))+' 更新':stamp.format(new Date(createdAt))+' 创建';
+  const timeTitle='创建于 '+stamp.format(new Date(createdAt))+(edited?'，最近更新于 '+stamp.format(new Date(updatedAt)):'');
   const layout=editor?.state.doc.attrs||{}, landscape=layout.orientation==='landscape';
   const margin=marginMm[layout.paperMargin]||25.4;
   const width=view.width==='full'?'100%':(view.width==='wide'?960:728)+(landscape?232:0)+'px';
@@ -128,31 +171,42 @@ function Document({id, initial, notify}) {
   const gap=[0,4,6,12].includes(layout.paragraphGap)?layout.paragraphGap+'pt':'.55em';
   return <main className="rich-page" data-paper={background} style={{'--reading-width':width,'--margin-adjust':Math.round((25.4-margin)*5)+'px','--reading-bg':background,'--base-text':textSize+'pt','--paragraph-gap':gap}}>
     <style media="print">{'@page {size:A4 '+(landscape?'landscape':'portrait')+';margin:'+margin+'mm}'}</style>
-    <DocumentHeader word leftTitle fileKey={fileKey} name={title} details={{title,icon}} iconOpen={iconOpen} setIconOpen={setIconOpen}
-      onRename={readOnly?undefined:rename} onIcon={value=>{setIcon(value);edit({icon:value})}} status={online>1?online+' 人在线 · '+status:status} state={status==='已保存'?'ready':'editing'} extra={modeMenu} notify={notify} onFind={()=>setFinding(value=>!value)}>
-      <Action onClick={()=>importInput.current.click()}><FileInput/>导入 Word 为新文档</Action>
-      <Action onClick={exportWord}><Download/>导出 Word (.docx)</Action>
-      <Action onClick={copy}><Copy/>保存为副本</Action>
+    <DocumentHeader fileKey={fileKey} word leftTitle name={title} details={{title}}
+      onRename={readOnly||!editor?undefined:async value=>{
+        const trimmed=value.trim();
+        if(!trimmed){notify('请输入文档名称');return false;}
+        rename(trimmed);
+        return flush();
+      }} status={readOnly?'只读':status} state={readOnly?'readonly':status==='已保存'?'ready':status.includes('未保存')||status==='正在重连'||conflict?'offline':'editing'} downloads={[{label:'导出 Word (.docx)',run:exportWord}]} onPrint={()=>window.print()} presence={online>1&&<span className="doc-presence">{online} 人在线</span>} notify={notify} findActive={finding} onFind={()=>setFinding(value=>!value)}>
+      <Action onClick={copy}><Copy/>创建副本</Action>
     </DocumentHeader>
-    {editor && <RichToolbar actions={{view,changeView,changeMode,find:()=>setFinding(true),count,copy}} notify={notify} editor={editor} enabled={!readOnly&&!titleFocus} insertOpen={insertOpen} setInsertOpen={setInsertOpen} onImport={()=>importInput.current.click()} onExport={exportWord}/>}
-    {finding && <form className="rich-find" onSubmit={e=>{e.preventDefault();findNext()}}><Search size={15}/><input autoFocus aria-label="查找正文" value={query} onChange={e=>setQuery(e.target.value)}/><button>查找下一个</button><button type="button" onClick={()=>setFinding(false)}>关闭</button></form>}
-    {conflict && <div className="rich-notice" role="status">另一窗口已保存修改。<button onClick={copy}>将当前编辑保存为副本</button></div>}
+    {editor && <RichToolbar actions={{view,changeView}} notify={notify} editor={editor} enabled={!readOnly&&!titleFocus} insertOpen={insertOpen} setInsertOpen={setInsertOpen}/>}
+    {conflict && <div className="rich-notice" role="status">另一窗口已保存修改。<button onClick={copy}>为当前编辑创建副本</button></div>}
     {!conflict && status.includes('未保存') && <div className="rich-notice" role="status">{status}<button onClick={flush}>重试保存</button><button onClick={exportWord}>导出当前内容</button></div>}
-        {stats&&<div className="rich-statistics" role="status"><strong>字数统计</strong><span>{stats.words} 个词</span><span>{stats.chars} 个字符（不含空格）</span><button aria-label="关闭字数统计" onClick={()=>setStats(null)}><X size={14}/></button></div>}
-    {view.outline&&<section className="rich-outline" aria-label="文档大纲"><header>大纲<button aria-label="关闭大纲" onClick={()=>changeView({outline:false})}><X size={14}/></button></header>
-      {headings.length?headings.map(h=><button key={h.pos} style={{paddingInlineStart:8+(h.level-1)*10}} onClick={()=>{editor.chain().focus().setTextSelection(h.pos+1).scrollIntoView().run();if(innerWidth<900)changeView({outline:false})}}>{h.text}</button>):<small>输入的标题将展示在此</small>}</section>}
-    <div className="rich-scroll"><article className="rich-paper">
-      <input hidden={!view.title} ref={titleInput} className="rich-title" aria-label="文档标题" placeholder="无标题文档" maxLength={160} readOnly={readOnly} value={name} onFocus={()=>setTitleFocus(true)} onBlur={()=>setTitleFocus(false)} onChange={e=>rename(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();if(editor){editor.commands.setTextSelection(1);editor.view.focus()}}}}/>
-      <div hidden={!view.title} className="rich-meta"><span><UserRound size={14}/>本机用户</span><i/><span><Clock3 size={14}/>{time} 创建</span></div>
-      <div className="rich-body"><div className="rich-canvas" ref={canvas} data-empty={editor?.isEmpty} data-readonly={readOnly}/>
-      {editor && !readOnly && <TableTools editor={editor} canvas={canvas}/>}</div>
-    </article></div>
-    {editor?.isEmpty&&!readOnly&&!templatesClosed&&<section className="rich-templates" aria-label="文档模板">
+    <div className="rich-stage">
+      {finding && <form className="rich-find" role="search" aria-label="查找正文" onSubmit={e=>{e.preventDefault();findMatch(1)}} onKeyDown={e=>{if(e.key==='Escape'){e.preventDefault();closeFind()}}}>
+        <Search size={14} className="rich-find-icon" aria-hidden="true"/>
+        <input autoFocus aria-label="查找正文" placeholder="查找正文…" value={query} onChange={e=>setQuery(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&e.shiftKey){e.preventDefault();findMatch(-1)}}}/>
+        {query&&<span className="rich-find-count" aria-live="polite">{findHits.length?`${activeHit>=0?activeHit+1:0}/${findHits.length}`:'0/0'}</span>}
+        <button type="button" className="rich-find-btn" aria-label="上一个" title="上一个 (Shift+Enter)" disabled={!findHits.length} onClick={()=>findMatch(-1)}><ChevronUp size={15}/></button>
+        <button type="submit" className="rich-find-btn" aria-label="下一个" title="下一个 (Enter)" disabled={!findHits.length}><ChevronDown size={15}/></button>
+        <button type="button" className="rich-find-btn" aria-label="关闭查找" title="关闭 (Esc)" onClick={closeFind}><X size={14}/></button>
+      </form>}
+      {view.outline&&<section className="rich-outline" aria-label="文档大纲"><header>大纲<button aria-label="关闭大纲" onClick={()=>changeView({outline:false})}><X size={14}/></button></header>
+        {headings.length?headings.map(h=><button key={h.pos} style={{paddingInlineStart:8+(h.level-1)*10}} onClick={()=>{editor.chain().focus().setTextSelection(h.pos+1).scrollIntoView().run();if(innerWidth<900)changeView({outline:false})}}>{h.text}</button>):<small>输入的标题将展示在此</small>}</section>}
+      <div className="rich-scroll"><article className="rich-paper">
+        <input hidden={!view.title} ref={titleInput} className="rich-title" aria-label="文档标题" placeholder="无标题文档" maxLength={160} readOnly={readOnly} value={name} onFocus={()=>setTitleFocus(true)} onBlur={()=>setTitleFocus(false)} onChange={e=>rename(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();if(editor){editor.commands.setTextSelection(1);editor.view.focus()}}}}/>
+        <div hidden={!view.title} className="rich-meta">{author&&<><span><UserRound size={14}/>{author}</span><i/></>}<span title={timeTitle}><Clock3 size={14}/>{time}</span></div>
+        <div className="rich-body"><div className="rich-canvas" ref={canvas} data-empty={editor?.isEmpty} data-readonly={readOnly}/>
+        {editor && !readOnly && <TableTools editor={editor} canvas={canvas}/>}</div>
+      </article></div>
+    </div>
+    {showTemplates&&editor?.isEmpty&&!readOnly&&!templatesClosed&&<section className="rich-templates" aria-label="文档模板">
       <div><label><Search size={14}/><input aria-label="搜索模板" placeholder="输入关键词搜索模板" value={templateQuery} onChange={e=>setTemplateQuery(e.target.value)}/></label>
       <button aria-label="关闭模板" onClick={()=>setTemplatesClosed(true)}><X size={15}/></button></div>
       <div className="rich-template-cards">{[['meeting','会议纪要'],['brief','项目简报']].filter(([,label])=>label.includes(templateQuery.trim())).map(([key,label])=><button key={key} disabled={loadingTemplate} onClick={()=>useTemplate(key,label)}><FileText size={16}/>{label}</button>)}
       {!['会议纪要','项目简报'].some(label=>label.includes(templateQuery.trim()))&&<small>没有匹配的模板</small>}</div>
     </section>}
-    <input hidden ref={importInput} type="file" aria-label="导入 Word 为新文档" accept=".docx" onChange={async e=>{const file=e.target.files?.[0];e.target.value='';if(!file)return;try{if(await flush()){const key=await importDocument(file);location.assign(fileURL(key))}}catch(err){notify(err.message)}}}/>
+    <footer className="rich-statistics" title="字数不含空格">字数 {stats.chars.toLocaleString('zh-CN')}<i/>词数 {stats.words.toLocaleString('zh-CN')}</footer>
   </main>;
 }

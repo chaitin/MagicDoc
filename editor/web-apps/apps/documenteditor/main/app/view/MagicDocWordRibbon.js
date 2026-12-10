@@ -38,7 +38,7 @@ define(['documenteditor/main/app/view/MagicDocInsertPickers','documenteditor/mai
         const image=type=>DE.getController('HeaderFooterTab').onInsertImageClick(null,{value:type});
         const links=()=>DE.getController('Links'), text=()=>view.btnInsertText;
         const items=[
-          cmd('图片','btn-insertimage','.slot-insertimage button',null,[cmd('本地图片',null,null,()=>image('file')),cmd('网络图片',null,null,()=>image('url'))]),
+          cmd('图片','btn-insertimage','.slot-insertimage button',()=>image('file')),
           cmd('形状','btn-insertshape','#slot-btn-insshape button',null,p=>pickers.shapes(p,ctl.getApplication().getCollection('ShapeGroups'),type=>{
               close();if(!enabled('#slot-btn-insshape button'))return;
               view.btnInsertShape.toggle(true,true);ctl._addAutoshape(true,type);ctl._isAddingShape=true;
@@ -191,7 +191,7 @@ define(['documenteditor/main/app/view/MagicDocInsertPickers','documenteditor/mai
             commandPanel=panel;trigger=fileAnchor();trigger.setAttribute('aria-expanded','true');
             const r=trigger.getBoundingClientRect();panel.style.setProperty('--md-panel-x',Math.max(6,Math.min(innerWidth-338,r.left))+'px');
             panel.style.setProperty('--md-panel-y',Math.min(innerHeight-40,r.bottom+4)+'px');
-            commandHeading=node('header','md-sheet-panel-heading',toolbar.querySelector('.ribtab>a[data-tab="'+CSS.escape(key)+'"]')?.dataset.title||tabs.find(t=>t[0]===key)?.[1]||'编辑工具');
+            commandHeading=node('header','md-sheet-panel-heading',tabs.find(t=>t[0]===key)?.[1]||toolbar.querySelector('.ribtab>a[data-tab="'+CSS.escape(key)+'"]')?.dataset.title||'编辑工具');
             const back=node('button','','×');back.type='button';back.setAttribute('aria-label','关闭工具面板');back.onclick=()=>close(true);
             commandHeading.append(back);panel.prepend(commandHeading);panel.dataset.mdSheetPanel='commands';
             if(key!=='headerfooter')back.focus();
@@ -200,16 +200,16 @@ define(['documenteditor/main/app/view/MagicDocInsertPickers','documenteditor/mai
             return !!item&&item.$el.css('display')!=='none'&&!item.isDisabled();}
         function formats(key,anchor=fileAnchor(),flat=false){
             const panel=fileMenu.panels[key];
-            const labels={DOCX:'Word 文档',PDF:'PDF 文档',ODT:'开放文本文档',MD:'Markdown',TXT:'纯文本',
-                DOTX:'Word 模板',RTF:'富文本文档',PDFA:'归档 PDF',OTT:'开放文档模板',DOCM:'启用宏的 Word 文档',
-                FB2:'电子书 · FB2',EPUB:'电子书 · EPUB','HTML (Zipped)':'HTML 网页',JPG:'JPEG 图片',PNG:'PNG 图片'};
+            const labels={DOCX:'Word 文档 (.docx)',PDF:'PDF 文档 (.pdf)',MD:'Markdown (.md)',DOCM:'启用宏的 Word 文档 (.docm)',
+                'HTML (Zipped)':'HTML 网页 (.html)',JPG:'JPEG 图片 (.jpg)',PNG:'PNG 图片 (.png)'};
             if(!panel||!allowed(key))return [];
-            const entries=panel.formats.flat().filter(f=>f.name!=='DOCM'||panel.fileType==='docm').map(f=>({
+            const allowedFormats=new Set(['DOCX','PDF','MD','HTML','JPG','PNG',...(panel.fileType==='docm'?['DOCM']:[])]);
+            const entries=panel.formats.flat().map(f=>({
                 label:labels[f.name]||f.name,ext:f.name==='HTML (Zipped)'?'HTML':f.name,
                 action:()=>{if(allowed(key))left.clickSaveAsFormat({hide:complete},f.type,key==='save-copy'?f.ext:undefined);}
-            }));
+            })).filter(entry=>allowedFormats.has(entry.ext));
             if(flat)return entries;
-            const primary=entries.filter(f=>['DOCX','PDF','ODT'].includes(f.ext)),rest=entries.filter(f=>!primary.includes(f));
+            const primary=entries.filter(f=>['DOCX','PDF','MD'].includes(f.ext)),rest=entries.filter(f=>!primary.includes(f));
             if(rest.length)primary.push({label:'更多格式…',divide:true,action:()=>show(anchor,rest,true)});
             return primary;
         }
@@ -281,12 +281,11 @@ define(['documenteditor/main/app/view/MagicDocInsertPickers','documenteditor/mai
                 moreOptions('行距',()=>[1,1.15,1.5,2,2.5,3].map(n=>cmd(String(n),null,'#slot-btn-linespace button',()=>ctl.onLineSpaceToggle(null,{value:n},true))))
             ]),
             group('布局',[
-                cmd('页边距',null,'#slot-btn-pagemargins button',()=>ctl.onPageMarginsSelect(null,{value:'advanced'})),
-                moreOptions('纸张方向',()=>[['纵向',true],['横向',false]].map(([l,v])=>cmd(l,null,'#slot-btn-pageorient button',()=>ctl.onPageOrientSelect(null,{value:v,checked:true})))),
-                moreOptions('页面宽度',widthItems)
+                cmd('页面设置',null,'#slot-btn-pagemargins button',()=>ctl.onPageMarginsSelect(null,{value:'advanced'})),
+                moreOptions('纸张方向',()=>[['纵向',true],['横向',false]].map(([l,v])=>cmd(l,null,'#slot-btn-pageorient button',()=>ctl.onPageOrientSelect(null,{value:v,checked:true}))))
             ]),
             group('视图',[cmd('大纲',null,null,()=>left.leftMenu.showMenu('navigation')),moreOptions('工具栏布局',layoutItems)]),
-            group('工具',[...toolItems(),cmd('审阅',null,null,()=>tab('review'))])
+            cmd('审阅',null,null,()=>tab('review'))
         ];
         fileMenu.showRibbonMenu=key=>{
             if(key&&!['saveas','save-copy'].includes(key))return false;
@@ -370,8 +369,9 @@ define(['documenteditor/main/app/view/MagicDocInsertPickers','documenteditor/mai
         const outside=e=>{if((popup||commandPanel)&&!popup?.contains(e.target)&&!sub?.contains(e.target)&&!trigger?.contains(e.target)&&!commandPanel?.contains(e.target)&&!(commandPanel&&e.target.closest('.dropdown-menu,.asc-window,.modals-mask')))close();};
         const dismiss=e=>{if((popup||commandPanel)&&e.key==='Escape'&&!(commandPanel&&(commandPanel.querySelector('.open')||Common.Utils.ModalWindow.isVisible()))){e.preventDefault();e.stopImmediatePropagation();close(true);}};
         window.addEventListener('keydown',dismiss,true);
-        document.addEventListener('pointerdown',outside,true);window.addEventListener('resize',()=>close());
-        window.addEventListener('pagehide',()=>{window.removeEventListener('keydown',quickInsert,true);close();locks.disconnect();pendingList=null;Common.NotificationCenter.off('document:ready',deliverList);Common.NotificationCenter.off('document:ready',updateActions);delete fileMenu.showRibbonMenu;window.removeEventListener('message',titleMenu);window.removeEventListener('keydown',dismiss,true);document.removeEventListener('pointerdown',outside,true);},{once:true});
+        const onResize=()=>close();
+        document.addEventListener('pointerdown',outside,true);window.addEventListener('resize',onResize);window.addEventListener('blur',onResize);
+        window.addEventListener('pagehide',()=>{window.removeEventListener('keydown',quickInsert,true);close();locks.disconnect();pendingList=null;Common.NotificationCenter.off('document:ready',deliverList);Common.NotificationCenter.off('document:ready',updateActions);delete fileMenu.showRibbonMenu;window.removeEventListener('message',titleMenu);window.removeEventListener('keydown',dismiss,true);document.removeEventListener('pointerdown',outside,true);window.removeEventListener('resize',onResize);window.removeEventListener('blur',onResize);},{once:true});
         layout(mode,false);
         root.classList.add('md-word-ribbon-ready');
     }

@@ -1,15 +1,38 @@
 import {markdownAPI} from './markdown-api';
 import {documentAPI,importDocument,newDocument,renameDocument} from './rich-api';
+import {knowledgeAPI} from './knowledge-api';
 import {newClientID} from './client-id';
 export const formats = {
-  rich: ['在线文档','#508cff'], docx: ['Word 文档','#3287ff'], xlsx:['表格','#06b77d'], pptx:['幻灯片','#ff7841'], pdf:['PDF','#fa5662'], md:['Markdown','#32756b'],
+  rich: ['在线文档','#7655d1'], docx: ['Word 文档','#3287ff'], xlsx:['表格','#06b77d'], pptx:['幻灯片','#ff7841'], pdf:['PDF','#fa5662'], md:['Markdown','#525b66'],
 };
+// Keep template galleries and insert commands hidden until the template workflow is revisited.
+export const showTemplates = false;
 export const tiles = [
   ['文档','rich','blank','无标题文档'],['表格','xlsx','blank','无标题表格'],['幻灯片','pptx','blank','空白演示'],
   ['Markdown','md','blank','空白 Markdown'],['会议纪要','rich','meeting','会议纪要'],['项目简报','rich','brief','项目简报'],['任务清单','xlsx','tasks','任务清单'],['预算表','xlsx','budget','预算表'],
 ];
-export function meta() {try{return JSON.parse(localStorage.getItem('yunpage.files.v1'))||{}}catch{return {}}}
-export function update(name,changes){let all=meta();all[name]={...all[name],...changes};localStorage.setItem('yunpage.files.v1',JSON.stringify(all))}
+const fileMetaKey = 'yunpage.files.v1';
+const fileMetaChanged = 'magicdoc:file-meta-changed';
+
+export function meta() {try{return JSON.parse(localStorage.getItem(fileMetaKey))||{}}catch{return {}}}
+export function update(name,changes){
+ const all=meta();
+ all[name]={...all[name],...changes};
+ localStorage.setItem(fileMetaKey,JSON.stringify(all));
+ window.dispatchEvent(new Event(fileMetaChanged));
+}
+
+export function subscribeFileMeta(listener){
+ function onStorage(event){
+   if(event.key===fileMetaKey||event.key===null)listener();
+ }
+ window.addEventListener('storage',onStorage);
+ window.addEventListener(fileMetaChanged,listener);
+ return ()=>{
+   window.removeEventListener('storage',onStorage);
+   window.removeEventListener(fileMetaChanged,listener);
+ };
+}
 export const extOf=f=>f.split('.').pop().toLowerCase();
 export const fileURL=key=>'/studio/docs/'+encodeURIComponent(key.slice(key.indexOf(':')+1));
 export async function resolveDocument(id,signal){
@@ -25,20 +48,26 @@ async function officeList() {
  return new DOMParser().parseFromString(await response.text(),'text/html');
 }
 const officeName=link=>new URL(link.getAttribute('href'),location.origin+'/example/').searchParams.get('fileName');
-async function officeAPI(id='',body){
- const r=await fetch('/studio/api/office/'+id,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:undefined);
+async function officeAPI(id='',body,signal){
+ const r=await fetch('/studio/api/office/'+id,{signal,cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
  const data=await r.json();
- if(!r.ok)throw Error(data.error||'Office 文件服务暂不可用');
+ if(!r.ok)throw Error(data.error||'文档服务暂不可用');
  return data;
 }
-export async function getOfficeFile(id){
+export async function getOfficeFile(id,{signal,checkStorage=true}={}){
  if(!/^[a-f0-9]{32}$/.test(id))throw Error('找不到 Office 文件');
- const file=await officeAPI(id);
+ const file=await officeAPI(id,undefined,signal);
+ if(!checkStorage)return file;
  const html=await officeList();
  if(![...html.querySelectorAll('a.stored-edit')].some(a=>officeName(a)===file.storageName))throw Error('找不到 Office 文件');
  return file;
 }
-export const renameFile=(key,name)=>key.startsWith('rich:')?renameDocument(key.slice(5),name,newClientID()):officeAPI(key.slice(7),{name});
+export function renameFile(key,name){
+ const [kind,id]=key.split(':');
+ if(kind==='rich')return renameDocument(id,name,newClientID());
+ if(kind==='md')return markdownAPI(id,{rename:name});
+ return officeAPI(id,{name});
+}
 export async function listFiles(){
  const [html,office,docs,rich]=await Promise.all([officeList(),officeAPI(),markdownAPI(),documentAPI()]);
  const available=new Set([...html.querySelectorAll('a.stored-edit')].map(officeName));
@@ -54,6 +83,29 @@ export async function officeBlob(storageName) {
  const response=await fetch('/example/download'+query);
  if(!response.ok)throw Error('暂时无法读取 Office 原文件');
  return response.blob();
+}
+export async function fileNode(key) {
+ try{return (await knowledgeAPI()).files?.[key]}catch{return undefined}
+}
+export async function copyOfficeFile({name,storageName},node) {
+ const dot=name.lastIndexOf('.');
+ const ext=dot>0?name.slice(dot):'';
+ const base=dot>0?name.slice(0,dot):name;
+ const copyName=base.slice(0,Math.max(1,255-ext.length-3))+' 副本'+ext;
+ return upload(await officeBlob(storageName),copyName,node);
+}
+export async function copyFile(key,name,node) {
+ const [kind,id]=key.split(':');
+ if(kind==='rich'){
+  const doc=await documentAPI(id);
+  return newDocument((doc.name||'无标题文档').slice(0,155)+' 副本',doc.content,doc.icon,node);
+ }
+ if(kind==='md'){
+  const doc=await markdownAPI(id);
+  const copyName=(doc.name||name).replace(/\.md$/i,'').slice(0,174)+' 副本.md';
+  return upload(new Blob([doc.text||''],{type:'text/markdown;charset=utf-8'}),copyName,node);
+ }
+ return copyOfficeFile(await officeAPI(id),node);
 }
 export async function convertOfficeDocument(key,node) {
  const {name,storageName}=await officeAPI(key.slice(7));
