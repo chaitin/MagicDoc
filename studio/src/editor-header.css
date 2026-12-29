@@ -499,17 +499,6 @@ html[data-theme=dark] .word-rename input {
   object-fit: cover;
 }
 
-.rich-peer-caret img,
-.md-peer-name img {
-  display: inline-block;
-  width: 15px;
-  height: 15px;
-  object-fit: cover;
-  border-radius: 50%;
-  margin-right: 4px;
-  vertical-align: middle;
-}
-
 @media (max-width: 680px) {
   .doc-presence.peer-faces {
     display: none;

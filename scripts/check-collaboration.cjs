@@ -28,6 +28,13 @@ const expectText = (page, value) => page.waitForFunction(({selector, peer, value
   return node?.textContent === value;
 }, {selector, peer, value});
 
+const expectPeerLabel = page => page.waitForFunction(peer => {
+  const caret = document.querySelector(peer);
+  const label = caret?.querySelector(':scope > span.peer-label');
+  return label?.textContent === '协作甲' && !caret.querySelector('img') &&
+    getComputedStyle(label).opacity === '1' && label.scrollWidth <= label.clientWidth;
+}, peer);
+
 (async () => {
   const browser = await chromium.launch({channel:'chrome', args:['--no-proxy-server']});
   try {
@@ -81,6 +88,12 @@ const expectText = (page, value) => page.waitForFunction(({selector, peer, value
     await expectText(right, typed);
     assert(batches.length >= 2 && batches.length <= 14, 'continuous typing sent '+batches.length+' batches');
     assert(pushes.some(data => data.changes?.length || data.updates?.length), 'missing delta push');
+
+    await expectPeerLabel(right);
+    // An idle collaborator keeps their name without a hover or another edit.
+    await right.mouse.move(0, 0);
+    await right.waitForTimeout(3200);
+    await expectPeerLabel(right);
     await edge(left, true);
     await right.waitForFunction(peer => {
       const caret = document.querySelector(peer);
@@ -90,6 +103,7 @@ const expectText = (page, value) => page.waitForFunction(({selector, peer, value
       range.setEndBefore(caret);
       return range.toString() === '';
     }, peer);
+    await expectPeerLabel(right);
     await edge(left, false);
 
     // Keep the browser IME open longer than the typing deadline.

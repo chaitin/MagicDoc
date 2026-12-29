@@ -26,7 +26,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
  });
  await c.getByRole('button',{name:'预览',exact:true}).click();await caret(a,'阿晴').waitFor({state:'detached'});
  await c.getByRole('button',{name:'分栏',exact:true}).click();await caret(a,'阿晴').waitFor();
- assert.equal(await a.locator('.md-peer-name').filter({hasText:'小林'}).count(),0);
+ assert.equal(await a.locator('.md-peer-caret > .peer-label').filter({hasText:'小林'}).count(),0);
  await c.close();await caret(a,'阿晴').waitFor({state:'detached',timeout:18000});assert.deepEqual(errors,[]);
  console.log('Bidirectional account names, selected text, caret mapping after emoji edit, preview and peer expiry passed');
 }finally{await b.close();}})().catch(e=>{console.error(e);process.exitCode=1});

@@ -2,6 +2,9 @@ import {account, trackDraft, waitForSession} from '../session';
 import {loadCurrentUser} from '../im-bridge';
 import {connectTransport} from './transport';
 import {scheduleSync} from './scheduler';
+import {peerColors, stylePeer} from './peers';
+import {watchPeerLabels} from '../../../editor/web-apps/apps/common/peer-caret';
+import './peers.css';
 
 // The editor owns the unconfirmed operations and their position mapping.
 // The shared client owns timing, transport, session recovery and presence.
@@ -10,6 +13,8 @@ export function connectCollaboration({kind, id, root, http, adapter, hasUploads,
   const controller = new AbortController();
   const {signal} = controller;
   let nickname = '', peopleKey = '', cursorKey = '', scheduler;
+  let colors = new Map();
+  const positionLabels = watchPeerLabels(root, signal);
   const dirty = () => adapter.dirty() || hasUploads();
   const untrack = trackDraft(dirty);
   const transport = connectTransport({kind, id, account, http, signal,
@@ -20,12 +25,15 @@ export function connectCollaboration({kind, id, root, http, adapter, hasUploads,
     const peopleJSON = JSON.stringify(people);
     if (peopleKey !== peopleJSON) {
       peopleKey = peopleJSON;
-      onOnline(people);
+      colors = peerColors(people);
+      onOnline(people.map(person => ({...person, color:colors.get(person.id)})));
+      cursorKey = '';
     }
     const key = JSON.stringify([result.version, result.peers]);
     if (cursorKey !== key) {
       cursorKey = key;
-      adapter.paint(result.peers || []);
+      adapter.paint((result.peers || []).map(peer => stylePeer(peer, colors)));
+      positionLabels();
     }
   }
 

@@ -1,0 +1,52 @@
+.peer-caret {
+  position: relative;
+  display: inline;
+  margin-left: -2px;
+  border-left: 2px solid var(--peer);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html[data-theme=dark] .peer-caret {
+  border-left-color: color-mix(in srgb, var(--peer) 65%, white);
+}
+
+.peer-caret > .peer-label {
+  position: absolute;
+  z-index: 2;
+  bottom: calc(100% - 1px);
+  left: -2px;
+  width: max-content;
+  max-width: min(240px, 60vw);
+  box-sizing: border-box;
+  padding: 1px 6px;
+  border-radius: 5px 5px 5px 1px;
+  background: var(--peer);
+  color: white;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+  font: 500 11px/15px var(--studio-font-sans);
+  letter-spacing: normal;
+  text-align: start;
+  text-indent: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.peer-label.align-end {
+  left: auto;
+  right: 0;
+  border-radius: 5px 5px 1px 5px;
+}
+
+.peer-label.below {
+  top: calc(100% - 1px);
+  bottom: auto;
+  border-radius: 1px 5px 5px 5px;
+}
+
+.peer-label.below.align-end { border-radius: 5px 1px 5px 5px; }
+
+@media print {
+  .peer-caret { display: none !important; }
+}

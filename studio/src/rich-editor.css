@@ -1678,29 +1678,6 @@ html[data-theme=dark] :is(.table-float, .table-header-menu, .table-popover-menu)
   pointer-events: none;
 }
 
-/* Peer Cursors */
-.rich-peer-caret {
-  position: relative;
-  display: inline;
-  border-left: 2px solid var(--peer);
-  margin-left: -2px;
-  pointer-events: none;
-  user-select: none;
-}
-
-.rich-peer-caret > span {
-  position: absolute;
-  bottom: 100%;
-  left: -2px;
-  z-index: 1;
-  padding: 1px 4px;
-  border-radius: 3px 3px 3px 0;
-  background: var(--peer);
-  color: #fff;
-  font: 11px/14px system-ui;
-  white-space: nowrap;
-}
-
 /* Enhanced Code Block */
 .rich-canvas .rich-code-block {
   margin: .75em 0;
@@ -1973,7 +1950,6 @@ html[data-theme=dark] .rich-canvas .rich-code-block .token:is(.regex, .important
   .rich-image-size-badge,
   .column-resize-handle,
   .table-caret-hint > p::before,
-  .rich-peer-caret,
   .rich-code-header,
   .rich-file-actions { display: none !important; }
   .rich-canvas .rich-toggle[data-open=false] > .rich-toggle-inner > .rich-toggle-body { display: block !important; }

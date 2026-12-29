@@ -13,7 +13,7 @@ export function OnlinePeople({people}) {
  if (people.length < 2) return null;
  return <span className="doc-presence peer-faces" aria-label={people.map(p=>p.name).join('、')}>
    {people.slice(0,4).map(p=><span key={p.id} title={p.name}
-     style={{'--peer':'hsl('+parseInt(p.id.slice(0,4),16)%360+' 54% 42%)'}}>
+     style={{'--peer':p.color}}>
      {p.avatar?<img src={p.avatar} alt={p.name} referrerPolicy="no-referrer"/>:Array.from(p.name)[0]}
    </span>)}
    {people.length} 人在线

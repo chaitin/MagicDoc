@@ -123,32 +123,6 @@ html[data-theme=dark] .markdown-page {
   height: 12px;
 }
 
-/* Collaborative Peer Cursors */
-.md-peer-caret {
-  position: relative;
-  display: inline;
-  border-left: 2px solid var(--peer);
-  margin-left: -1px;
-  margin-right: -1px;
-  pointer-events: none;
-}
-
-.md-peer-name {
-  position: absolute;
-  z-index: 2;
-  bottom: 100%;
-  left: -2px;
-  white-space: nowrap;
-  max-width: 11em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  border-radius: 3px 3px 3px 0;
-  padding: 1px 5px;
-  background: var(--peer);
-  color: #fff;
-  font: 600 10px/13px system-ui, sans-serif;
-}
-
 .md-peer-selection {
   background: color-mix(in srgb, var(--peer) 17%, transparent);
 }
