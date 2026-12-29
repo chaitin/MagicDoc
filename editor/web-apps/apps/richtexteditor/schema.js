@@ -4,7 +4,7 @@ import {Decoration, DecorationSet} from '@tiptap/pm/view';
 import {Extension, Mark} from '@tiptap/core';
 import {TaskItem,TaskList} from '@tiptap/extension-list';
 import {BlockMeta,ParagraphLayout,Formula,Callout,Contents,PageDivider,LayoutColumns,LayoutColumn,Toggle,ToggleSummary,ToggleBody,EnhancedCodeBlock,FileCard} from './blocks';
-import {ImageBlock} from './image-block';
+import {ImageBlock, inlineImageView} from './image-block';
 import {Mention} from './mention';
 import StarterKit from '@tiptap/starter-kit';
 import {TableKit, TableView} from '@tiptap/extension-table';
@@ -53,6 +53,7 @@ export const extensions = [
   TextStyleKit, Highlight.configure({multicolor: true}),
   TextAlign.configure({types: ['heading', 'paragraph']}),
   TableKit.configure({table:{resizable:true,cellMinWidth:25,View:DocumentTableView}}), Image.extend({
+    addNodeView: () => inlineImageView,
     renderHTML({HTMLAttributes: attrs}) {
       const src = attrs.src;
       if (!storedImage.test(src)) return ['img', attrs];

@@ -34,7 +34,11 @@ export default function MarkdownEditor({id,notify,snapshot}){
  useEffect(()=>{
     if(!infoOpen)return;
     const root=preview.current;
-    const count=()=>setStats(documentStats(root.textContent));
+    const count=()=>{
+       const content=root.cloneNode(true);
+       content.querySelectorAll('.image-size-controls').forEach(el=>el.remove());
+       setStats(documentStats(content.textContent));
+    };
     count();
     const observer=new MutationObserver(count);
     observer.observe(root,{childList:true});

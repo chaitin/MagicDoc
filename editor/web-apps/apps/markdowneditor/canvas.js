@@ -8,13 +8,14 @@ import {syntaxHighlighting,HighlightStyle} from '@codemirror/language';
 import {tags} from '@lezer/highlight';
 import {fencePainter} from './fence-colors';
 import {renderMarkdown} from './render.mjs';
+import {bindImageSizes} from './image-size';
 import {format,toolbarState} from './commands';
 import {mediaInput} from './media';
 import {presenceField,showPeers} from './presence';
 
 export function mountCanvas(parent,preview,initial,{connect,onToolbar,clientID,upload,notify}){
  const media=mediaInput(upload,notify);
- let paint,view,sync,visible=true;
+ let paint,view,sync,clearImages,visible=true;
  const permission=new Compartment();
  let viewer=initial.role==='viewer';
  const policy=()=>[EditorState.readOnly.of(viewer),EditorView.editable.of(!viewer)];
@@ -23,9 +24,21 @@ export function mountCanvas(parent,preview,initial,{connect,onToolbar,clientID,u
     viewer=value;
     if(viewer)media.cancel();
     view.dispatch({effects:permission.reconfigure(policy())});
+    render();
  }
  const painter=fencePainter();
- function render(){cancelAnimationFrame(paint);paint=requestAnimationFrame(()=>{preview.innerHTML=renderMarkdown(view.state.doc.toString());painter.preview(preview);});}
+ const canResize=()=>!view.state.readOnly&&visible&&preview.parentElement?.dataset.mode==='split';
+ function render(){
+    cancelAnimationFrame(paint);
+    clearImages?.();
+    clearImages=null;
+    paint=requestAnimationFrame(()=>{
+       const editable=canResize();
+       preview.innerHTML=renderMarkdown(view.state.doc.toString(),editable);
+       painter.preview(preview);
+       if(editable)clearImages=bindImageSizes(preview,view,canResize,notify);
+    });
+ }
  const adapter={
     dirty:()=>sendableUpdates(view.state).length>0,
     paint:peers=>showPeers(view,peers),
@@ -75,8 +88,8 @@ export function mountCanvas(parent,preview,initial,{connect,onToolbar,clientID,u
  return {
     insertFiles:(files,kind)=>!viewer&&media.insert(view,files,kind),
     flush:sync.flush,text:()=>view.state.doc.toString(),focus:()=>view.focus(),
-    cursorVisible(v){visible=v;sync.cursor();},
+    cursorVisible(v){visible=v;render();sync.cursor();},
     command:(id,value)=>!viewer&&format(view,id,value),
-    destroy(){sync.destroy();media.destroy();cancelAnimationFrame(paint);view.destroy();},
+    destroy(){sync.destroy();media.destroy();cancelAnimationFrame(paint);clearImages?.();view.destroy();},
  };
 }

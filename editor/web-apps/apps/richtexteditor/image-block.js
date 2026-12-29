@@ -1,5 +1,7 @@
 import {Node} from '@tiptap/core';
 import {NodeSelection, Plugin, TextSelection} from '@tiptap/pm/state';
+import {closeHistory} from '@tiptap/pm/history';
+import {createImageResize} from '../common/image-resize';
 import {storedImage} from './media';
 import {deleteBlockNode} from './block-ops';
 
@@ -98,6 +100,81 @@ function openLightbox(src, alt, caption) {
   closeBtn.focus();
 }
 
+function observeEditable(editor, listener) {
+  let listeners = editableSyncMap.get(editor);
+  if (!listeners) editableSyncMap.set(editor, listeners = new Set());
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function changeImageWidth(editor, getPos, width) {
+  const pos = getPos();
+  if (!editor.isEditable || typeof pos !== 'number') return;
+  const {state, view} = editor;
+  const node = state.doc.nodeAt(pos);
+  if (!['image', 'imageBlock'].includes(node?.type.name)) return;
+  const tr = closeHistory(state.tr).setNodeAttribute(pos, 'width', width);
+  if (node.attrs.height != null) tr.setNodeAttribute(pos, 'height', null);
+  view.dispatch(tr.setSelection(NodeSelection.create(tr.doc, pos)));
+  view.focus();
+}
+
+function syncImage(img, {src, alt, title}) {
+  if (img.getAttribute('src') !== src) {
+    if (storedImage.test(src)) {
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.srcset = src + '?thumbnail=1';
+    } else {
+      img.removeAttribute('srcset');
+    }
+    img.src = src;
+  }
+  img.alt = alt || '';
+  if (title) img.title = title;
+  else img.removeAttribute('title');
+}
+
+// Imported, pasted and older images can share a paragraph with text. Keep
+// them inline and preserve their marks, position and original image URL.
+export function inlineImageView({node, editor, getPos}) {
+  const frame = document.createElement('span');
+  frame.contentEditable = 'false';
+  const img = document.createElement('img');
+  img.draggable = false;
+  frame.append(img);
+  syncImage(img, node.attrs);
+  const resize = createImageResize({
+    frame, img, editable: () => editor.isEditable,
+    container: () => frame.closest('p,h1,h2,h3,h4,h5,h6,td,th,.tiptap') || frame.parentElement,
+    getWidth: () => Number(node.attrs.width) || null,
+    commit: width => changeImageWidth(editor, getPos, width),
+    focusEditor: () => editor.view.focus(),
+  });
+  const unobserve = observeEditable(editor, resize.sync);
+  return {
+    dom: frame,
+    update(next) {
+      if (next.type !== node.type || next.attrs.src !== node.attrs.src) return false;
+      node = next;
+      syncImage(img, node.attrs);
+      resize.sync();
+      return true;
+    },
+    selectNode() {
+      frame.classList.add('ProseMirror-selectednode');
+      resize.select(true);
+    },
+    deselectNode() {
+      frame.classList.remove('ProseMirror-selectednode');
+      resize.select(false);
+    },
+    stopEvent: e => !!e.target.closest?.('.image-size-controls'),
+    ignoreMutation: () => true,
+    destroy() { unobserve(); resize.destroy(); },
+  };
+}
+
 export const ImageBlock = Node.create({
   name: 'imageBlock',
   group: 'block',
@@ -182,9 +259,7 @@ export const ImageBlock = Node.create({
   addNodeView() {
     return ({node, editor, getPos}) => {
       let currentNode = node;
-      let resizing = false;
       let editingCaption = false;
-      let activeResizeCleanup = null;
 
       const dom = document.createElement('figure');
       dom.className = 'rich-image-block';
@@ -209,37 +284,6 @@ export const ImageBlock = Node.create({
         editor.view.dispatch(editor.state.tr.setSelection(NodeSelection.create(editor.state.doc, pos)));
         editor.view.focus();
       });
-
-      const sizeBadge = document.createElement('span');
-      sizeBadge.className = 'rich-image-size-badge';
-      sizeBadge.hidden = true;
-
-      const leftHandle = document.createElement('div');
-      leftHandle.className = 'rich-image-resize rich-image-resize-left';
-      leftHandle.setAttribute('role', 'separator');
-      leftHandle.setAttribute('aria-label', '拖动左侧调整图片宽度');
-      leftHandle.setAttribute('aria-orientation', 'vertical');
-
-      const rightHandle = document.createElement('div');
-      rightHandle.className = 'rich-image-resize rich-image-resize-right';
-      rightHandle.setAttribute('role', 'separator');
-      rightHandle.setAttribute('aria-label', '拖动右侧调整图片宽度');
-      rightHandle.setAttribute('aria-orientation', 'vertical');
-
-      const cornerSpecs = [
-        ['nw', -1, -1, '拖动左上角等比缩放图片'],
-        ['ne', 1, -1, '拖动右上角等比缩放图片'],
-        ['sw', -1, 1, '拖动左下角等比缩放图片'],
-        ['se', 1, 1, '拖动右下角等比缩放图片'],
-      ];
-      const cornerHandles = cornerSpecs.map(([pos, dxDir, dyDir, label]) => {
-        const el = document.createElement('div');
-        el.className = `rich-image-corner rich-image-corner-${pos}`;
-        el.setAttribute('role', 'separator');
-        el.setAttribute('aria-label', label);
-        return {el, dxDir, dyDir};
-      });
-      const allHandles = [leftHandle, rightHandle, ...cornerHandles.map(c => c.el)];
 
       const toolbar = document.createElement('div');
       toolbar.className = 'rich-image-toolbar';
@@ -273,21 +317,16 @@ export const ImageBlock = Node.create({
       sep1.className = 'rich-image-tool-sep';
       toolbar.append(sep1);
 
-      const presetButtons = [];
-      for (const pct of [50, 75, 100]) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'rich-image-tool rich-image-tool-text';
-        btn.textContent = pct + '%';
-        btn.title = pct === 100 ? '铺满内容宽度' : `设为 ${pct}% 宽度`;
-        btn.addEventListener('click', e => {
-          e.stopPropagation();
-          const maxW = Math.max(MIN_IMAGE_WIDTH, Math.round(dom.getBoundingClientRect().width));
-          updateAttrs({width: pct === 100 ? null : Math.max(MIN_IMAGE_WIDTH, Math.round(maxW * (pct / 100)))});
-        });
-        presetButtons.push([pct, btn]);
-        toolbar.append(btn);
-      }
+      frame.append(img, toolbar);
+      dom.append(frame);
+      const resize = createImageResize({
+        frame, img, container: dom, toolbar, minWidth: MIN_IMAGE_WIDTH,
+        editable: () => editor.isEditable,
+        getWidth: () => sanitizeWidth(currentNode.attrs.width),
+        centered: () => sanitizeAlign(currentNode.attrs.align) === 'center',
+        commit: width => changeImageWidth(editor, getPos, width),
+        focusEditor: () => editor.view.focus(),
+      });
 
       const sep2 = document.createElement('span');
       sep2.className = 'rich-image-tool-sep';
@@ -589,136 +628,27 @@ export const ImageBlock = Node.create({
         : null;
       frameResizeObserver?.observe(frame);
 
-      function bindResize(handle, dxDir, dyDir = 0) {
-        handle.addEventListener('pointerdown', e => {
-          if (!editor.isEditable || e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          try { handle.setPointerCapture(e.pointerId); } catch {}
-          resizing = true;
-          dom.dataset.resizing = 'true';
-          document.body.classList.add('rich-image-is-resizing');
-
-          const startX = e.clientX;
-          const startY = e.clientY;
-          const frameRect = frame.getBoundingClientRect();
-          const startWidth = Math.round(frameRect.width);
-          const startHeight = Math.max(1, frameRect.height);
-          const aspect = startWidth / startHeight;
-          const maxWidth = Math.max(MIN_IMAGE_WIDTH, Math.round(dom.getBoundingClientRect().width));
-          const align = sanitizeAlign(currentNode.attrs.align);
-          const hFactor = align === 'center' ? 2 : 1;
-          let latestWidth = startWidth;
-
-          function showWidth(w) {
-            frame.style.width = w + 'px';
-            syncFrameWidth(w);
-            const pct = Math.min(100, Math.max(1, Math.round((w / maxWidth) * 100)));
-            sizeBadge.textContent = `${w} px · ${pct}%`;
-            sizeBadge.hidden = false;
-          }
-          showWidth(startWidth);
-
-          function onMove(ev) {
-            const dx = (ev.clientX - startX) * dxDir * hFactor;
-            let delta = dx;
-            if (dyDir !== 0) {
-              const dyAsWidth = (ev.clientY - startY) * dyDir * aspect;
-              if (Math.abs(dyAsWidth) > Math.abs(dx)) {
-                delta = dyAsWidth;
-              }
-            }
-            latestWidth = Math.round(Math.max(MIN_IMAGE_WIDTH, Math.min(maxWidth, startWidth + delta)));
-            showWidth(latestWidth);
-          }
-
-          function finish(commit) {
-            if (activeResizeCleanup === abortResize) activeResizeCleanup = null;
-            resizing = false;
-            delete dom.dataset.resizing;
-            document.body.classList.remove('rich-image-is-resizing');
-            sizeBadge.hidden = true;
-            window.removeEventListener('pointermove', onMove, true);
-            window.removeEventListener('pointerup', onUp, true);
-            window.removeEventListener('pointercancel', onCancel, true);
-            window.removeEventListener('keydown', onEsc, true);
-            if (commit && latestWidth !== currentNode.attrs.width) {
-              updateAttrs({width: latestWidth >= maxWidth - 2 ? null : latestWidth});
-            } else {
-              sync(currentNode);
-            }
-          }
-
-          function abortResize() { finish(false); }
-          function onUp() { finish(true); }
-          function onCancel() { finish(false); }
-          function onEsc(ev) {
-            if (ev.key === 'Escape') {
-              ev.preventDefault();
-              finish(false);
-            }
-          }
-
-          activeResizeCleanup = abortResize;
-          window.addEventListener('pointermove', onMove, true);
-          window.addEventListener('pointerup', onUp, true);
-          window.addEventListener('pointercancel', onCancel, true);
-          window.addEventListener('keydown', onEsc, true);
-        });
-      }
-
-      bindResize(leftHandle, -1, 0);
-      bindResize(rightHandle, 1, 0);
-      for (const {el, dxDir, dyDir} of cornerHandles) {
-        bindResize(el, dxDir, dyDir);
-      }
-
-      frame.append(img, leftHandle, rightHandle, ...cornerHandles.map(c => c.el), sizeBadge, toolbar);
-      dom.append(frame, captionWrap);
+      dom.append(captionWrap);
 
       function sync(n) {
         const editable = editor.isEditable;
         const align = sanitizeAlign(n.attrs.align);
-        const width = sanitizeWidth(n.attrs.width);
-        const src = n.attrs.src || '';
-        const alt = n.attrs.alt || '';
         const caption = n.attrs.caption || '';
 
         dom.dataset.align = align;
         if (n.attrs.blockId) dom.dataset.blockId = n.attrs.blockId;
         else delete dom.dataset.blockId;
 
-        if (!resizing) {
-          frame.style.width = width ? width + 'px' : '';
-          if (width) syncFrameWidth(width);
-        }
-
-        if (img.getAttribute('src') !== src) {
-          img.src = src;
-          if (storedImage.test(src)) {
-            img.loading = 'lazy';
-            img.decoding = 'async';
-            img.srcset = src + '?thumbnail=1';
-          } else {
-            img.removeAttribute('srcset');
-          }
-        }
-        img.alt = alt;
-
-        for (const h of allHandles) h.hidden = !editable;
+        resize.sync();
+        syncImage(img, n.attrs);
         for (const [key, btn] of Object.entries(alignButtons)) {
           btn.hidden = !editable;
           btn.setAttribute('aria-pressed', String(align === key));
         }
         sep1.hidden = !editable;
-        for (const [, btn] of presetButtons) btn.hidden = !editable;
         sep2.hidden = !editable;
         captionBtn.hidden = !editable;
         delBtn.hidden = !editable;
-
-        if (!editable && resizing) {
-          activeResizeCleanup?.();
-        }
 
         if (!editable) {
           editingCaption = false;
@@ -743,41 +673,36 @@ export const ImageBlock = Node.create({
         syncCaptionState();
       }
 
-      let editableListeners = editableSyncMap.get(editor);
-      if (!editableListeners) {
-        editableListeners = new Set();
-        editableSyncMap.set(editor, editableListeners);
-      }
-      const onEditableChange = () => sync(currentNode);
-      editableListeners.add(onEditableChange);
-
+      const unobserve = observeEditable(editor, () => sync(currentNode));
       sync(currentNode);
 
       return {
         dom,
         update(updatedNode) {
-          if (updatedNode.type !== currentNode.type) return false;
+          if (updatedNode.type !== currentNode.type || updatedNode.attrs.src !== currentNode.attrs.src) return false;
           currentNode = updatedNode;
           sync(updatedNode);
           return true;
         },
         selectNode() {
           dom.classList.add('ProseMirror-selectednode');
+          resize.select(true);
         },
         deselectNode() {
           dom.classList.remove('ProseMirror-selectednode');
+          resize.select(false);
         },
         stopEvent(e) {
           return (
             toolbar.contains(e.target) ||
-            allHandles.some(h => h.contains(e.target)) ||
+            e.target.closest?.('.image-size-controls') ||
             captionWrap.contains(e.target)
           );
         },
         ignoreMutation: () => true,
         destroy() {
-          editableSyncMap.get(editor)?.delete(onEditableChange);
-          activeResizeCleanup?.();
+          unobserve();
+          resize.destroy();
           frameResizeObserver?.disconnect();
         },
       };
