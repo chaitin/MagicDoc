@@ -35,8 +35,9 @@ if (Common === undefined)
 var FONT_TYPE_RECENT = 4;
 
 define([
-    'common/main/lib/component/ComboBox'
-], function () {
+    'common/main/lib/component/ComboBox',
+    'common/main/lib/component/MagicDocCombo'
+], function (_ComboBox, MagicDocCombo) {
     'use strict';
 
     Common.UI.ComboBoxFonts = Common.UI.ComboBox.extend((function() {
@@ -307,7 +308,7 @@ define([
                         '<li class="divider">',
                     '<% _.each(items, function(item) { %>',
                         '<li id="<%= item.id %>">',
-                            '<a class="font-item" tabindex="-1" type="menuitem" role="menuitemcheckbox" aria-checked="false" style="height:<%=scope.getListItemHeight()%>px;"></a>',
+                            '<a class="font-item" tabindex="-1" type="menuitem" role="menuitemcheckbox" aria-checked="false" data-font-name="<%- scope.getFontLabel(item.name) %>" title="<%- item.name %>" style="height:<%=scope.getListItemHeight()%>px;"></a>',
                         '</li>',
                     '<% }); %>',
                     '</ul>',
@@ -346,6 +347,9 @@ define([
 
                 this.setRawValue(oldRawValue);
                 this._input.attr('tabindex', oldTabindex);
+                if (this.options.placeholder) {
+                    this._input.attr('placeholder', this.options.placeholder);
+                }
 
                 this._input.on('keyup',     _.bind(this.onInputKeyUp, this));
                 this._input.on('keydown',   _.bind(this.onInputKeyDown, this));
@@ -411,9 +415,14 @@ define([
                                 clearInterval(me._timerSelection);
                                 me._timerSelection = undefined;
                                 var input = me._input[0],
-                                    text = me._selectedItem.get(me.displayField),
-                                    inputVal = input.value;
-                                if (me.rendered)  {
+                                    rawText = me._selectedItem.get(me.displayField),
+                                    labelText = me.getFontLabel ? me.getFontLabel(rawText) : rawText,
+                                    inputVal = input.value,
+                                    inputLower = inputVal.toLowerCase(),
+                                    text = (rawText.toLowerCase().indexOf(inputLower) === 0)
+                                        ? rawText
+                                        : (labelText && labelText.toLowerCase().indexOf(inputLower) === 0 ? labelText : null);
+                                if (me.rendered && text)  {
                                     if (document.selection) { // IE
                                         document.selection.createRange().text = text;
                                     } else if (input.selectionStart || input.selectionStart == '0') { //FF and Webkit
@@ -493,6 +502,21 @@ define([
                 if (e.isDefaultPrevented())
                     return;
 
+                if (val) {
+                    var selectedMatchesVal = false;
+                    if (this._selectedItem) {
+                        var selName = (this._selectedItem.get(this.displayField) || '').toLowerCase(),
+                            selLabel = (this.getFontLabel ? this.getFontLabel(this._selectedItem.get(this.displayField)) : selName).toLowerCase(),
+                            valLower = val.toLowerCase();
+                        selectedMatchesVal = (selName.indexOf(valLower) === 0) || (selLabel.indexOf(valLower) === 0);
+                    }
+                    if (!selectedMatchesVal) {
+                        this.selectCandidate(true);
+                    }
+                } else {
+                    this._selectedItem = null;
+                }
+
                 if (this._selectedItem) {
                     record[this.valueField] = this._selectedItem.get(this.displayField);
                     this.setRawValue(record[this.valueField]);
@@ -532,6 +556,10 @@ define([
                 return listItemHeight;
             },
 
+            getFontLabel: function(name) {
+                return MagicDocCombo.fontLabel(name);
+            },
+
             loadSprite: function(callback) {
                 this.spriteThumbs = new CThumbnailLoader();
                 this.spriteThumbs.load(thumbs[thumbIdx].path, callback);
@@ -542,7 +570,8 @@ define([
 
                 this.loadSprite(function() {
                     spriteCols = Math.floor(me.spriteThumbs.width / (thumbs[thumbIdx].width)) || 1;
-                    var fonts = store.toJSON(), preferred = me.options.preferredFonts;
+                    var fonts = store.toJSON(),
+                        preferred = me.options.preferredFonts === false ? null : (me.options.preferredFonts || MagicDocCombo.PREFERRED_FONTS);
                     if (preferred) {
                         const rank = name => preferred.includes(name) ? preferred.indexOf(name) : preferred.length;
                         fonts.sort((a,b) => rank(a.name) - rank(b.name));
@@ -634,7 +663,7 @@ define([
             onInsertItem: function(item) {
                 $(this.el).find('ul').prepend(_.template([
                     '<li id="<%= item.id %>">',
-                        '<a class="font-item" tabindex="-1" type="menuitem" role="menuitemcheckbox" aria-checked="false" style="height:<%=scope.getListItemHeight()%>px;"></a>',
+                        '<a class="font-item" tabindex="-1" type="menuitem" role="menuitemcheckbox" aria-checked="false" data-font-name="<%- scope.getFontLabel(item.name) %>" title="<%- item.name %>" style="height:<%=scope.getListItemHeight()%>px;"></a>',
                     '</li>'
                 ].join(''))({
                     item: item.attributes,
@@ -720,8 +749,15 @@ define([
                 if (!this._fontsArray)
                     this._fontsArray = this.store.toJSON();
 
+                var matches = function(candidate) {
+                    var lower = (candidate || '').toLowerCase();
+                    return full ? (lower === inputVal) : (lower.indexOf(inputVal) === 0);
+                };
+
                 var font = _.find(this._fontsArray, function(font) {
-                    return (full) ? (font[me.displayField].toLowerCase() == inputVal) : (font[me.displayField].toLowerCase().indexOf(inputVal) == 0)
+                    var rawName = font[me.displayField] || '',
+                        label = me.getFontLabel ? me.getFontLabel(rawName) : rawName;
+                    return matches(rawName) || (label !== rawName && matches(label));
                 });
 
                 if (font) {
