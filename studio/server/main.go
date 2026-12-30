@@ -55,6 +55,8 @@ type request struct {
 	status                     int
 	after                      func()
 	socket                     *collaborationSocket
+	lockedDoc                  string
+	lockedText                 sql.NullString
 	syncRead                   bool // validated WebSocket poll, including cursor and delta pushes
 	publishPresence            func()
 	changedDoc                 string
@@ -134,6 +136,10 @@ func (c *request) begin() {
 	// Lock the tree before taking row locks. A subtree cannot change libraries
 	// between a write's permission check and its commit, or miss a concurrent insert.
 	if c.post && !c.syncRead {
+		if c.socket != nil {
+			c.lockCollaboration()
+			return
+		}
 		path := c.r.URL.Path
 		move := path == "/knowledge/" && (c.body["action"] == "relocate" || c.body["action"] == "transfer") ||
 			strings.HasPrefix(path, "/admin/v1/folders/") && (c.r.Method == "PATCH" || strings.HasSuffix(path, "/transfer")) ||
@@ -156,7 +162,11 @@ func (c *request) row(q string, args ...any) *sql.Row {
 	return c.tx.QueryRowContext(c.r.Context(), q, args...)
 }
 func (c *request) each(q string, fn func(*sql.Rows), args ...any) {
-	rows, e := c.tx.QueryContext(c.r.Context(), q, args...)
+	query := c.tx.QueryContext
+	if c.tx == nil && c.socket != nil && c.syncRead {
+		query = c.db.QueryContext
+	}
+	rows, e := query(c.r.Context(), q, args...)
 	check(e)
 	defer rows.Close()
 	for rows.Next() {
@@ -315,13 +325,25 @@ func (c *request) publicRoute() {
 // row locks, permission checks, version conflict handling and audit hooks.
 func (c *request) execute(path string) {
 	c.prepareAccess(path)
-	c.begin()
-	if c.post && !c.syncRead && c.uid != "" {
+	// The point query reads the ACL and revision in a single snapshot.
+	// WebSocket reads can then use immutable deltas up to that revision.
+	// Link tickets require a second authorization query in the same snapshot.
+	poll := c.socket != nil && c.syncRead && c.cookie("mdlink-"+c.socket.doc) == ""
+	if !poll {
+		c.begin()
+	}
+	if c.post && !c.syncRead && c.uid != "" && c.socket == nil {
 		c.actor()
 	}
 	result := c.route(path)
 	c.checkAccess()
-	c.commit()
+	if poll {
+		if c.publishPresence != nil {
+			c.publishPresence()
+		}
+	} else {
+		c.commit()
+	}
 	if c.after != nil {
 		c.after()
 	}
@@ -451,8 +473,12 @@ func openDB() *sql.DB {
 	address.RawQuery = q.Encode()
 	db, e := sql.Open("pgx", address.String())
 	check(e)
-	db.SetMaxOpenConns(24)
-	db.SetMaxIdleConns(8)
+	// A change wakes several subscribers at once. Reuse their connections
+	// (and prepared ACL plans) across bursts, then release spare capacity.
+	const maxConns = 24
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(maxConns)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	return db
 }
 func connect() *sql.DB {

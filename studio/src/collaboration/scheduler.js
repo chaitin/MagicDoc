@@ -12,7 +12,9 @@ export function scheduleSync({dirty, request, exchange, connected = () => false,
   function arm() {
     clearTimeout(timer);
     if (stopped || running || composing) return;
-    const next = Math.max(retryAt, Math.min(writeAt, readAt, cursorAt));
+    // A buffered write already carries the cursor. A separate presence poll
+    // could still be in flight when the write deadline arrives.
+    const next = patch ? retryAt : Math.max(retryAt, Math.min(writeAt, readAt, writeAt === Infinity ? cursorAt : Infinity));
     timer = setTimeout(run, Math.max(0, Math.ceil(next - now())));
   }
   function changed(urgent = false) {
@@ -29,11 +31,14 @@ export function scheduleSync({dirty, request, exchange, connected = () => false,
     arm();
   }
   function wake(reason) {
-    if (reason === 'presence') return cursor();
-    // Bound the queue to one delta. A gap, concurrent exchange or lost
-    // acknowledgement always falls back to a read from the confirmed base.
-    patch = !running && !retry && reason?.body ? reason : null;
-    readAt = 0;
+    if (reason === 'presence') {
+      cursorAt = Math.min(cursorAt, Math.max(now() + 40, lastSent + cursorInterval));
+      return arm();
+    }
+    // Keep one authenticated push even if a read or write is in flight.
+    // Its base is checked after the reply and never overrides a lost ACK.
+    if (reason?.body) patch = reason;
+    else readAt = 0; // Reconnect and bare hints require an authenticated read.
     arm();
   }
   function composition(active) {
@@ -79,7 +84,7 @@ export function scheduleSync({dirty, request, exchange, connected = () => false,
       if (stopped || composing) return;
       const t = now();
       const write = retry != null || (dirty() && writeAt <= t);
-      const incoming = patch;
+      const incoming = readAt > t && !retry ? patch : null;
       patch = null;
       readAt = Infinity;
       let body, result;
@@ -111,15 +116,23 @@ export function scheduleSync({dirty, request, exchange, connected = () => false,
         if (write) retry = body;
         result = await exchange(body);
       }
-      // Do not dispatch a remote transaction into the middle of an IME preedit.
-      if (composing && !stopped) await new Promise(done => { resumeComposition = done; });
+      // Another preedit can start after compositionend resolves the waiter
+      // but before its continuation runs. Keep the same reply until idle.
+      while (composing && !stopped) await new Promise(done => { resumeComposition = done; });
       if (stopped) return;
       retry = null;
       retryAt = 0;
       shared = !!result.shared;
       const {behind, remote} = receive(result, body);
       if (behind) readAt = 0;
-      else if (remote) cursor(); // republish the selection at its new version
+      else {
+        if (patch && patch.body.version <= result.version) patch = null;
+        if (remote) {
+          // Coalesce cursor remaps from a burst of remote edits. Local moves
+          // still use cursor() and the next write always wins.
+          cursorAt = Math.min(cursorAt, Math.max(now() + 80, lastSent + cursorInterval));
+        }
+      }
       if (!dirty()) {
         writeAt = firstEdit = Infinity;
         status('已保存');

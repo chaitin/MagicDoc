@@ -15,21 +15,30 @@ import (
 	"time"
 )
 
-func (c *request) actor() {
+func (c *request) requestID() string {
 	requestID := c.w.Header().Get("X-Request-Id")
 	if requestID == "" {
 		requestID = id()
 		c.w.Header().Set("X-Request-Id", requestID)
 	}
-	c.setActor(requestID)
+	return requestID
 }
 
-func (c *request) setActor(requestID string) {
-	notify := "0"
+func (c *request) actor() {
+	c.setActor(c.requestID())
+}
+
+func notifySetting() string {
 	if os.Getenv("MAGICDOC_WEBHOOK_URL") != "" {
-		notify = "1"
+		return "1"
 	}
-	c.exec("SELECT set_config('magicdoc.actor',$1,true),set_config('magicdoc.request',$2,true),set_config('magicdoc.notify',$3,true)", c.uid, requestID, notify)
+	return "0"
+}
+
+const actorSettings = "set_config('magicdoc.actor',$1,true),set_config('magicdoc.request',$2,true),set_config('magicdoc.notify',$3,true)"
+
+func (c *request) setActor(requestID string) {
+	c.exec("SELECT "+actorSettings, c.uid, requestID, notifySetting())
 }
 
 type webhook struct {

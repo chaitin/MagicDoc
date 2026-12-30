@@ -21,7 +21,7 @@ async function until(label, condition) {
   }
 }
 
-// Cursor labels are in the editor DOM but are never part of the saved text.
+// Markdown uses inline labels. Rich text positions them outside contenteditable.
 const expectText = (page, value) => page.waitForFunction(({selector, peer, value}) => {
   const node = document.querySelector(selector)?.cloneNode(true);
   node?.querySelectorAll(peer).forEach(el => el.remove());
@@ -35,17 +35,118 @@ const expectPeerLabel = page => page.waitForFunction(peer => {
     getComputedStyle(label).opacity === '1' && label.scrollWidth <= label.clientWidth;
 }, peer);
 
+async function checkRichComposition(left, right, cdp, initial) {
+  const preedit = async (...parts) => {
+    for (const text of parts) {
+      await cdp.send('Input.imeSetComposition', {text, selectionStart:text.length, selectionEnd:text.length});
+      await left.waitForTimeout(40);
+    }
+  };
+  const lines = (page, expected) => page.waitForFunction(expected =>
+    JSON.stringify([...document.querySelectorAll('.tiptap > p')].map(p => p.textContent)) === JSON.stringify(expected), expected);
+  await edge(right, false);
+  await edge(left, false);
+  await left.bringToFront();
+  await left.waitForFunction(() => {
+    const {state, view} = document.querySelector('.tiptap').editor;
+    const pos = view.coordsAtPos(state.selection.head);
+    const bar = document.querySelector('.rich-peer-caret')?.getBoundingClientRect();
+    return bar?.height && Math.abs(bar.right - pos.left) < 2 && Math.abs(bar.top - pos.top) < 2;
+  });
+  const label = await left.locator('.rich-peer-caret .peer-label').elementHandle();
+  assert.equal(await label.evaluate(el => el.closest('[contenteditable]') === null), true);
+  // A final DOM check alone could miss the name disappearing for a frame.
+  const frames = await label.evaluateHandle(el => {
+    const stats = {seen:0, hidden:0};
+    function sample() {
+      stats.seen++;
+      if (!el.isConnected || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) stats.hidden++;
+      stats.next = requestAnimationFrame(sample);
+    }
+    sample();
+    return stats;
+  });
+  await preedit('n','ni','nih','nihao');
+  await lines(left, [initial + 'nihao']);
+  await preedit(''); // Cancel without leaving a stray first letter.
+  await lines(left, [initial]);
+  await preedit('n','ni','nihao');
+  await cdp.send('Input.insertText', {text:'你好'});
+  await left.keyboard.type('123456789', {delay:80});
+  const first = initial + '你好123456789';
+  await lines(right, [first]);
+  const {seen, hidden} = await frames.evaluate(stats => {
+    cancelAnimationFrame(stats.next);
+    return stats;
+  });
+  assert(seen > 1 && hidden === 0, `peer label hidden in ${hidden} of ${seen} sampled frames`);
+  assert(await label.evaluate(el => el.isConnected && el.textContent === '协作乙'),
+    'peer label disappeared during local edits');
+
+  // Move away without explicitly ending the IME. A digit can appear locally
+  // even when a stuck composition blocks all further sync in both directions.
+  await preedit('换行');
+  await left.keyboard.press('Enter');
+  await left.keyboard.press('2');
+  await lines(right, [first + '换行', '2']);
+  await preedit('z','zh','zhong');
+  await cdp.send('Input.insertText', {text:'中'});
+  await lines(right, [first + '换行', '2中']);
+  await preedit('文');
+  await left.locator('.tiptap > p').first().click({position:{x:1,y:8}});
+  await preedit('p','pin');
+  await cdp.send('Input.insertText', {text:'拼'});
+  const expected = ['拼' + first + '换行', '2中文'];
+  await Promise.all([lines(left, expected), lines(right, expected)]);
+  await right.reload();
+  await lines(right, expected);
+  await left.locator(peer).waitFor({state:'detached'});
+
+  // Simulate losing compositionend altogether: leaving the body should still
+  // release both a pending local write and a remote edit in another paragraph.
+  await left.locator(selector).dispatchEvent('compositionstart', {bubbles:true});
+  await left.keyboard.insertText('甲');
+  await edge(right, false);
+  await right.keyboard.insertText('乙');
+  await lines(right, [expected[0], expected[1] + '乙']);
+  await left.locator('.rich-title').click();
+  const recovered = ['拼甲' + first + '换行', '2中文乙'];
+  await Promise.all([lines(left, recovered), lines(right, recovered)]);
+  await left.locator(selector).press('ControlOrMeta+a');
+  await left.keyboard.insertText(initial);
+  await expectText(right, initial);
+}
+
 (async () => {
   const browser = await chromium.launch({channel:'chrome', args:['--no-proxy-server']});
   try {
     const errors = [];
-    const [left,right] = await Promise.all([LEFT,RIGHT].map(async value => {
-      const page = await browser.newPage();
+    const session = async (value, context) => {
+      const page = await (context || await browser.newContext()).newPage();
       page.setDefaultTimeout(10000);
       page.on('pageerror', e => errors.push(e.message));
-      await page.context().addCookies([{url:new URL(url).origin+'/', name:'test', value}]);
+      if (value) await page.context().addCookies([{url:new URL(url).origin+'/', name:'test', value}]);
       return page;
-    }));
+    };
+    const [left,right] = await Promise.all([session(LEFT),session(RIGHT)]);
+    if (process.env.SUITE) {
+      const open = async page => {
+        await page.goto(url);
+        await page.locator(selector).waitFor();
+        return page;
+      };
+      await Promise.all([open(left), open(right)]);
+      const cdp = await left.context().newCDPSession(left);
+      const check = {
+        input:require('./check-rich-ime.cjs'),
+        structure:require('./check-rich-structure.cjs'),
+        ...require('./check-collaboration-scenarios.cjs'),
+      }[process.env.SUITE];
+      await check({left, right, cdp, assert, edge, expectText, kind, selector, peer, endpoint,
+        join:async (value, context) => open(await session(value, context))});
+      assert.deepEqual(errors, []);
+      return;
+    }
     const batches = [], pushes = [];
     let connected = 0, drop = false, blocked = false;
     await left.routeWebSocket('**/studio/api/collaboration/**', client => {
@@ -98,6 +199,10 @@ const expectPeerLabel = page => page.waitForFunction(peer => {
     await right.waitForFunction(peer => {
       const caret = document.querySelector(peer);
       if (!caret) return false;
+      if (peer === '.rich-peer-caret') {
+        const pos = document.querySelector('.tiptap').editor.view.coordsAtPos(1);
+        return Math.abs(caret.getBoundingClientRect().right - pos.left) < 2;
+      }
       const range = document.createRange();
       range.setStart(caret.parentNode, 0);
       range.setEndBefore(caret);
@@ -119,6 +224,7 @@ const expectPeerLabel = page => page.waitForFunction(peer => {
     await expectText(right, composed);
 
     if (kind === 'rich') {
+      await checkRichComposition(left, right, cdp, composed);
       const title = left.getByRole('textbox', {name:'文档标题'});
       await title.selectText();
       await cdp.send('Input.imeSetComposition', {text:'biaoti',selectionStart:6,selectionEnd:6});

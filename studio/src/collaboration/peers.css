@@ -8,6 +8,12 @@
   -webkit-user-select: none;
 }
 
+.rich-peer-caret {
+  position: absolute;
+  z-index: 2;
+  width: 0;
+}
+
 html[data-theme=dark] .peer-caret {
   border-left-color: color-mix(in srgb, var(--peer) 65%, white);
 }

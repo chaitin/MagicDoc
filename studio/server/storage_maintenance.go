@@ -17,15 +17,21 @@ var resourceURL = regexp.MustCompile(`/studio/api/documents/([a-f0-9]{32})/(?:at
 
 // Track removals in the same transaction as the authoritative snapshot.
 // Unfinished uploads start unlinked. Undo or restoring a reference cancels GC.
-func (c *request) syncMedia(doc, content string) {
+func mediaReferences(doc, content string) []string {
 	refs := []string{}
 	for _, m := range resourceURL.FindAllStringSubmatch(content, -1) {
 		if m[1] == doc {
 			refs = append(refs, m[2])
 		}
 	}
-	c.exec(`UPDATE document_attachments SET unlinked_at=CASE WHEN id=ANY($2) THEN NULL ELSE now() END
-  WHERE doc_id=$1 AND (unlinked_at IS NULL)<>(id=ANY($2))`, doc, refs)
+	return refs
+}
+
+const updateMediaLinks = `UPDATE document_attachments SET unlinked_at=CASE WHEN id=ANY($2) THEN NULL ELSE now() END
+  WHERE doc_id=$1 AND (unlinked_at IS NULL)<>(id=ANY($2))`
+
+func (c *request) syncMedia(doc, content string) {
+	c.exec(updateMediaLinks, doc, mediaReferences(doc, content))
 }
 
 // Migration is explicit and resumable. Verify the stored bytes before swapping

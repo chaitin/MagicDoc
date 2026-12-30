@@ -90,6 +90,22 @@ func checkManagedOffice(t *testing.T, owner, reader browser, readerID string) {
 	key := str(obj(cfg["document"])["key"])
 	source := str(obj(cfg["document"])["url"])
 	callback := str(obj(cfg["editorConfig"])["callbackUrl"])
+	// Upgrading a reader must join the existing editing generation under
+	// their own identity. A later downgrade must not issue another save URL.
+	setRole := func(role string) M {
+		owner.api("/personal/share/office:"+doc, M{"action": "grant", "ids": []string{readerID}, "role": role}, 200)
+		return config(reader)
+	}
+	joined := setRole("editor")
+	ed := obj(joined["editorConfig"])
+	if obj(joined["document"])["key"] != key || obj(ed["user"])["id"] != readerID ||
+		ed["mode"] != "edit" || obj(ed["coEditing"])["mode"] != "fast" || ed["callbackUrl"] != callback {
+		t.Fatal("second Office editor did not join the same generation with its own identity")
+	}
+	readonly := setRole("viewer")
+	if obj(readonly["editorConfig"])["callbackUrl"] != nil || obj(obj(readonly["document"])["permissions"])["edit"] != false {
+		t.Fatal("downgraded editor received write access on reopen")
+	}
 	internal := func(method, url string, body M, bearer string, status int) []byte {
 		t.Helper()
 		r := httptest.NewRequest(method, url, bytes.NewBufferString(encode(body)))

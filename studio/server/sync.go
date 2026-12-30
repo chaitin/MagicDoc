@@ -25,24 +25,44 @@ func snapshot(v any) string {
 	return data
 }
 func (c *request) content(f *file) string {
+	if c.lockedDoc == f.id && c.lockedText.Valid {
+		return c.lockedText.String
+	}
 	var s string
 	check(c.row("SELECT content FROM files WHERE id=$1 AND version=$2", f.id, f.version).Scan(&s))
 	return s
 }
 func (c *request) save(f *file, client, data, content string) {
-	c.saveSnapshot(f, content, 1)
+	var clients, changes []string
 	if client != "" {
-		c.exec("INSERT INTO changes VALUES($1,$2,$3,$4)", f.id, f.version, client, data)
-		c.written = []revision{{f.version, client, data}}
+		clients, changes = []string{client}, []string{data}
 	}
-	c.syncMedia(f.id, content)
+	c.saveSnapshot(f, content, clients, changes, true)
 }
 
-func (c *request) saveSnapshot(f *file, content string, revisions int64) {
+func (c *request) saveSnapshot(f *file, content string, clients, changes []string, media bool) {
 	allow(f.editable())
-	f.version += revisions
+	base := f.version
+	f.version += int64(max(1, len(changes)))
 	f.updated = max(now(), f.updated+1)
-	c.exec("UPDATE files SET content=$1,name=$2,icon=$3,version=$4,updated_at=$5 WHERE id=$6", content, f.name, f.icon, f.version, f.updated, f.id)
+	// The file is already locked. Do not hold the writer queue across a
+	// separate round trip for each of the snapshot, history and media links.
+	var refs []string
+	if media {
+		refs = mediaReferences(f.id, content)
+	}
+	c.exec(`WITH saved AS (
+ UPDATE files SET content=$3,name=$4,icon=$5,version=$6,updated_at=$7 WHERE id=$1 RETURNING id
+), logged AS (
+ INSERT INTO changes(doc,version,client,data)
+ SELECT saved.id,$8::bigint+i,u.client,u.data FROM saved
+ CROSS JOIN unnest($9::text[], $10::text[]) WITH ORDINALITY AS u(client,data,i)
+)
+`+updateMediaLinks+` AND $2::text[] IS NOT NULL`,
+		f.id, refs, content, f.name, f.icon, f.version, f.updated, base, clients, changes)
+	for i, data := range changes {
+		c.written = append(c.written, revision{base + 1 + int64(i), clients[i], data})
+	}
 	c.changedDoc = f.id
 }
 
@@ -207,15 +227,9 @@ func (c *request) markdown(f *file) M {
 			valid(clientID.MatchString(clients[i]))
 			text = apply(text, arr(m["changes"]))
 			data[i] = encode(m)
-			c.written = append(c.written, revision{base + 1 + int64(i), clients[i], data[i]})
 		}
-		c.saveSnapshot(f, text, int64(len(updates)))
-		c.exec(`INSERT INTO changes(doc,version,client,data)
- SELECT $1,$2::bigint+i,client,data FROM unnest($3::text[], $4::text[]) WITH ORDINALITY AS u(client,data,i)`,
-			f.id, base, clients, data)
-		if strings.Contains(old, "/studio/api/documents/") || strings.Contains(text, "/studio/api/documents/") {
-			c.syncMedia(f.id, text)
-		}
+		media := strings.Contains(old, "/studio/api/documents/") || strings.Contains(text, "/studio/api/documents/")
+		c.saveSnapshot(f, text, clients, data, media)
 	}
 	m := f.meta()
 	list := []json.RawMessage{}
@@ -243,6 +257,8 @@ type peer struct {
 type room struct {
 	recent  map[int64]revision
 	turns   chan struct{}
+	pushes  chan struct{}
+	batch   *broadcast
 	peers   map[participant]peer
 	sockets map[*collaborationSocket]bool
 }
@@ -273,7 +289,10 @@ func roomFor(doc string) *room {
 	}
 	r := live.rooms[doc]
 	if r == nil {
-		r = &room{turns: make(chan struct{}, 1), peers: make(map[participant]peer), sockets: make(map[*collaborationSocket]bool)}
+		r = &room{
+			turns: make(chan struct{}, 1), pushes: make(chan struct{}, concurrentPushes),
+			peers: make(map[participant]peer), sockets: make(map[*collaborationSocket]bool),
+		}
 		live.rooms[doc] = r
 	}
 	return r
@@ -304,8 +323,8 @@ func (r *room) remember(batch []revision) {
 	}
 }
 
-// The file version and permissions have already been read inside the SQL
-// transaction. Never serve a partial or non-contiguous range as complete.
+// The file version and permissions were read together. Bound the immutable
+// range to that version even if another commit arrived since the ACL check.
 func (c *request) history(f *file, base, limit int64) []revision {
 	if base > f.version {
 		fail(409, "文档已更新")
@@ -314,7 +333,14 @@ func (c *request) history(f *file, base, limit int64) []revision {
 	if len(rows) == 0 && base < f.version && c.socket != nil {
 		live.Lock()
 		recent := live.rooms[f.id].recent
-		for i := base + 1; i <= min(base+64, f.version); i++ {
+		// A writer reaching the front of the FIFO should catch up in one
+		// turn even after 49 small commits. Only expand the normal 16-step
+		// rich batch for complete cached ranges (64 x 4 KiB at most).
+		end := min(base+limit, f.version)
+		if c.syncRead && c.body["turn"] == true && f.version-base <= 64 {
+			end = f.version
+		}
+		for i := base + 1; i <= min(end, base+64); i++ {
 			rev, ok := recent[i%64]
 			if !ok || rev.version != i {
 				break
@@ -322,19 +348,19 @@ func (c *request) history(f *file, base, limit int64) []revision {
 			rows = append(rows, rev)
 		}
 		live.Unlock()
-		if int64(len(rows)) < min(f.version-base, limit) {
+		if base+int64(len(rows)) < end {
 			rows = nil
 		}
 	}
 	if len(rows) == 0 && base < f.version {
-		c.each("SELECT version,client,data FROM changes WHERE doc=$1 AND version>$2 ORDER BY version LIMIT $3", func(r *sql.Rows) {
+		c.each("SELECT version,client,data FROM changes WHERE doc=$1 AND version>$2 AND version<=$3 ORDER BY version", func(r *sql.Rows) {
 			var rev revision
 			check(r.Scan(&rev.version, &rev.client, &rev.data))
 			if rev.version != base+1+int64(len(rows)) {
 				fail(409, "文档已更新")
 			}
 			rows = append(rows, rev)
-		}, f.id, base, limit)
+		}, f.id, base, min(base+limit, f.version))
 		if int64(len(rows)) != min(limit, f.version-base) {
 			fail(409, "文档已更新")
 		}
@@ -389,6 +415,7 @@ func (c *request) presence(f *file, out M, client string, caret any, accepted bo
 	publish := func() {
 		self := participant{c.uid, client}
 		peers, people := []M{}, []M{}
+		var pending []M
 		seen := map[string]bool{}
 		live.Lock()
 		room := roomFor(f.id)
@@ -417,18 +444,35 @@ func (c *request) presence(f *file, out M, client string, caret any, accepted bo
 			}
 			// Tabs need distinct collaboration clients, but share a signed-in identity.
 			// Anonymous standalone editors have no account ID to compare.
-			if key != self && (key.uid == "" || key.uid != c.uid) && p.version == f.version && p.cursor != nil {
+			if p.cursor == nil || key == self || (key.uid != "" && key.uid == c.uid) {
+				continue
+			}
+			if p.version == f.version {
 				peers = append(peers, p.cursor)
+			} else if f.kind == "rich" && p.version < f.version {
+				// A recipient may already have mapped this cursor through its
+				// edits. Keep it alive without sending an obsolete position.
+				pending = append(pending, M{"id": key.uid, "client": key.client})
 			}
 		}
 		live.Unlock()
+		if len(pending) > 0 {
+			sort.Slice(pending, func(i, j int) bool {
+				a, b := pending[i], pending[j]
+				if a["client"] == b["client"] {
+					return str(a["id"]) < str(b["id"])
+				}
+				return str(a["client"]) < str(b["client"])
+			})
+			out["pendingPeers"] = pending
+		}
 		sort.Slice(people, func(i, j int) bool { return str(people[i]["id"]) < str(people[j]["id"]) })
 		sort.Slice(peers, func(i, j int) bool { return str(peers[i]["client"]) < str(peers[j]["client"]) })
 		out["people"] = people
 		out["peers"] = peers
 		out["online"] = len(people)
 	}
-	if c.tx != nil {
+	if c.tx != nil || c.socket != nil && c.syncRead {
 		c.publishPresence = publish
 	} else {
 		publish()

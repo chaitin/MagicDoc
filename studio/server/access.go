@@ -46,6 +46,49 @@ func (c *request) prepareAccess(path string) {
 	}
 }
 
+// The catalog views expand folder_tree for every folder. For a single
+// document, walk only its ancestors once, in the same snapshot as the file.
+// Keep the rules in sync with folder_access and effective_grants (schema.sql).
+// A restriction stops ordinary inheritance but never hides a library manager,
+// a trashed ancestor or a mandatory space membership.
+const documentScope = `WITH RECURSIVE
+ target AS MATERIALIZED (
+   SELECT id,kind,file_key,name,icon,storage_name,version,created,updated_at,
+          node,deleted_at,owner_id,creator_id FROM files WHERE id=$1
+ ),
+ path(node,inherit) AS (
+   SELECT o.node,true FROM target f JOIN folder_owners o ON o.node=f.node
+   UNION
+   SELECT n.parent,p.inherit AND r.node IS NULL FROM path p
+   JOIN knowledge_nodes n ON n.id=p.node LEFT JOIN restricted_nodes r ON r.node=p.node
+   WHERE n.parent IS NOT NULL
+ ),
+ library AS (SELECT r.* FROM path JOIN knowledge_roots r USING(node)),
+ scoped AS (
+   SELECT f.id,f.kind,f.file_key,f.name,f.icon,f.storage_name,f.version,f.created,f.updated_at,
+          f.node,f.deleted_at,coalesce(l.owner_id,f.owner_id) AS owner_id,f.creator_id,l.node AS library_id
+   FROM target f LEFT JOIN library l ON true
+ ),
+ spaces AS (
+   SELECT 'group:'||s.issuer||'|'||s.group_id AS principal,p.inherit
+   FROM path p JOIN doc_spaces s ON s.root=p.node
+ ),
+ inherited AS (
+   SELECT g.principal,g.role FROM path p JOIN folder_grants g USING(node)
+   WHERE p.inherit AND g.role<>'admin'
+   UNION ALL SELECT principal,'editor' FROM spaces WHERE inherit
+   UNION ALL SELECT o.owner_id,'editor' FROM path p JOIN folder_owners o USING(node)
+   WHERE p.inherit AND NOT EXISTS(SELECT FROM library)
+ ),
+ managers AS (SELECT m.principal FROM library JOIN knowledge_managers m USING(node)),
+ grants AS (
+   SELECT g.principal,g.role FROM target JOIN file_grants g USING(file_key)
+   UNION ALL SELECT principal,'admin' FROM managers
+   UNION ALL SELECT principal,role FROM inherited
+   WHERE NOT EXISTS(SELECT FROM target JOIN restricted_files USING(file_key))
+ )
+`
+
 func (c *request) documentAccess(key string) {
 	if c.auth == nil || c.uid == "" || !c.auth.directory || c.prepared == key {
 		return
@@ -55,11 +98,12 @@ func (c *request) documentAccess(key string) {
 	if c.tx != nil {
 		query = c.tx.QueryContext
 	}
-	rows, err := query(c.r.Context(), `SELECT g.principal FROM file_scope f
- JOIN effective_grants g USING(file_key)
+	rows, err := query(c.r.Context(), documentScope+`
+ SELECT g.principal FROM scoped f CROSS JOIN grants g
  LEFT JOIN file_grants u ON u.file_key=f.file_key AND u.principal=$2
- WHERE f.id=$1 AND f.owner_id<>$2 AND g.principal LIKE 'group:%'
- AND (u.role IS NULL OR g.role < u.role) UNION SELECT s.principal FROM file_scope f JOIN space_nodes s ON f.node=s.node WHERE f.id=$1`, key, c.uid)
+ WHERE f.owner_id<>$2 AND g.principal LIKE 'group:%'
+ AND (u.role IS NULL OR g.role < u.role)
+ UNION SELECT principal FROM spaces`, key, c.uid)
 	check(err)
 	defer rows.Close()
 	var ids []string

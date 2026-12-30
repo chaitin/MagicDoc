@@ -6,27 +6,38 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
-// Use two independent authenticated users, the real server and a fresh build
+// Use independent authenticated users, the real server and a fresh build
 // (cd studio && npm run build) with STUDIO_BROWSER_TEST=1 on an isolated DB.
 func TestCollaborationBrowser(t *testing.T) {
 	if os.Getenv("STUDIO_BROWSER_TEST") != "1" {
 		t.Skip("set STUDIO_BROWSER_TEST=1 for Chrome integration tests")
 	}
-	a, left, _, right, uid := collaborationTestUsers(t)
-	root := workspaceTestServer(t, a)
-	for _, kind := range []string{"rich", "md"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, scenario := range []string{"rich", "md", "rich-input", "rich-structure", "rich-concurrent", "md-concurrent", "rich-peers", "md-peers"} {
+		t.Run(scenario, func(t *testing.T) {
+			kind, suite, _ := strings.Cut(scenario, "-")
+			a, member := collaborationFixture(t)
+			left, _ := member("协作甲")
+			right, uid := member("协作乙")
+			root := workspaceTestServer(t, a)
 			path, body := "/", M{"name": "协同.md", "text": ""}
 			if kind == "rich" {
 				path, body = "/rich/", M{"name": "协同", "content": block("doc", block("paragraph"))}
 			}
 			doc := str(left.api(path, body, 201)["id"])
 			left.api("/personal/share/"+kind+":"+doc, M{"action": "grant", "ids": []string{uid}, "role": "editor"}, 200)
-			cmd := exec.Command("node", "../../scripts/check-collaboration.cjs")
-			cmd.Env = append(os.Environ(), "DOC_URL="+root+"/studio/docs/"+doc, "KIND="+kind, "WRITER_ID="+uid,
+			cmd := exec.CommandContext(t.Context(), "node", "../../scripts/check-collaboration.cjs")
+			cmd.Env = append(os.Environ(), "DOC_URL="+root+"/studio/docs/"+doc, "KIND="+kind, "WRITER_ID="+uid, "SUITE="+suite,
 				"LEFT="+left.cookies["test"].Value, "RIGHT="+right.cookies["test"].Value)
+			if suite == "peers" {
+				for _, person := range []struct{ name, role, key string }{{"协作丙", "editor", "THIRD"}, {"读者", "viewer", "READER"}} {
+					b, id := member(person.name)
+					left.api("/personal/share/"+kind+":"+doc, M{"action": "grant", "ids": []string{id}, "role": person.role}, 200)
+					cmd.Env = append(cmd.Env, person.key+"="+b.cookies["test"].Value)
+				}
+			}
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%v %s", err, out)
 			}
@@ -34,44 +45,55 @@ func TestCollaborationBrowser(t *testing.T) {
 	}
 }
 
-// Opt-in. Each writer uses a separate Chrome context, OIDC session and line.
+// Each writer gets a separate session and line. Large runs can mix Chrome and protocol writers.
 func TestCollaborationLoad(t *testing.T) {
 	raw := os.Getenv("STUDIO_LOAD_USERS")
 	if raw == "" {
 		t.Skip("set STUDIO_LOAD_USERS for the Chrome load test")
 	}
 	n, err := strconv.Atoi(raw)
-	if err != nil || n < 2 || n > 20 {
-		t.Fatal("STUDIO_LOAD_USERS must be 2..20")
-	}
-	a, member := collaborationFixture(t)
-	root := workspaceTestServer(t, a)
-	owner, _ := member("owner")
-	cookies := []string{owner.cookies["test"].Value}
-	var ids, lines []string
-	var paragraphs []any
-	for i := 0; i < n; i++ {
-		text := strconv.Itoa(i) + ".."
-		paragraphs = append(paragraphs, block("paragraph", M{"type": "text", "text": text}))
-		lines = append(lines, text)
-		if i > 0 {
-			editor, uid := member("editor" + strconv.Itoa(i))
-			ids = append(ids, uid)
-			cookies = append(cookies, editor.cookies["test"].Value)
-		}
+	if err != nil || n < 2 || n > 50 {
+		t.Fatal("STUDIO_LOAD_USERS must be 2..50")
 	}
 	for _, kind := range []string{"rich", "md"} {
 		t.Run(kind, func(t *testing.T) {
+			// Each editor starts with fresh, short-lived login sessions.
+			a, member := collaborationFixtureFor(t, 5*time.Minute)
+			root := workspaceTestServer(t, a)
+			owner, ownerID := member("owner")
+			cookies := []string{owner.cookies["test"].Value}
+			var ids, lines []string
+			var paragraphs []any
+			for i := 0; i < n; i++ {
+				text := strconv.Itoa(i) + ".."
+				paragraphs = append(paragraphs, block("paragraph", M{"type": "text", "text": text}))
+				lines = append(lines, text)
+				if i > 0 {
+					editor, uid := member("editor" + strconv.Itoa(i))
+					ids = append(ids, uid)
+					cookies = append(cookies, editor.cookies["test"].Value)
+				}
+			}
 			path, body := "/", M{"name": "load.md", "text": strings.Join(lines, "\n")}
 			if kind == "rich" {
 				path, body = "/rich/", M{"name": "load", "content": block("doc", paragraphs...)}
 			}
+			library := os.Getenv("STUDIO_LOAD_LIBRARY") == "1"
+			if library {
+				node := str(owner.api("/knowledge/", M{"action": "create", "name": "协同压测"}, 201)["id"])
+				for _, uid := range ids {
+					owner.api("/knowledge/", M{"action": "grant", "node": node, "principal": uid, "role": "editor"}, 200)
+				}
+				body["node"] = node
+			}
 			doc := str(owner.api(path, body, 201)["id"])
-			owner.api("/personal/share/"+kind+":"+doc, M{"action": "grant", "ids": ids, "role": "editor"}, 200)
+			if !library {
+				owner.api("/personal/share/"+kind+":"+doc, M{"action": "grant", "ids": ids, "role": "editor"}, 200)
+			}
 			cmd := exec.CommandContext(t.Context(), "node", "../../scripts/check-collaboration-load.cjs")
-			cmd.Env = append(os.Environ(), "DOC_URL="+root+"/studio/docs/"+doc, "KIND="+kind, "TEST_COOKIES="+encode(cookies))
+			cmd.Env = append(os.Environ(), "DOC_URL="+root+"/studio/docs/"+doc, "KIND="+kind, "ACCOUNTS="+encode(append([]string{ownerID}, ids...)), "TEST_COOKIES="+encode(cookies))
 			out, err := cmd.CombinedOutput()
-			t.Log(string(out))
+			t.Logf("library=%t %s", library, out)
 			if err != nil {
 				t.Fatal(err)
 			}

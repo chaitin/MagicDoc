@@ -22,15 +22,32 @@ type collaborationSocket struct {
 	doc  string
 	participant
 	guest   bool
-	pending chan string
+	pending chan roomHint
 	// Shared by this room only. No transaction is kept open while a tab
 	// rebases its unconfirmed steps.
-	turns    chan struct{}
-	mu       sync.Mutex // serializes the reader and the push worker
-	version  int64
-	stream   bool
-	lease    *time.Timer
-	lastRead time.Time
+	turns     chan struct{}
+	pushes    chan struct{} // bounded per room so readers cannot occupy the entire DB pool
+	mu        sync.Mutex    // serializes the reader and the push worker
+	version   int64
+	stream    bool
+	inherited bool // query plan hint only, never caches authorization
+	lease     *time.Timer
+	lastRead  time.Time
+}
+
+// One round trip for the tree lock, audit context and document lock. The
+// LockRows node locks the file only after the shared tree lock is acquired.
+// Re-read the ACL in the next statement, *after* any lock wait. Markdown
+// needs the locked text to apply its updates; rich text sends a snapshot.
+func (c *request) lockCollaboration() {
+	doc := c.socket.doc
+	found(exists(c.row(`WITH tree AS MATERIALIZED (
+ SELECT pg_advisory_xact_lock_shared(78120532), `+actorSettings+`
+)
+SELECT CASE WHEN f.kind='md' THEN f.content END
+ FROM tree CROSS JOIN files f WHERE f.id=$4 FOR UPDATE OF f`,
+		c.uid, c.requestID(), notifySetting(), doc).Scan(&c.lockedText)))
+	c.lockedDoc = doc
 }
 
 func (c *request) commit() {
@@ -49,21 +66,72 @@ func (c *request) commit() {
 	}
 }
 
-// Called under live.Mutex. Never wait on a slow reader. A change supersedes a
-// pending cursor hint; both result in a versioned exchange by the recipient.
+const (
+	broadcastThreshold = 8
+	broadcastWindow    = 75 * time.Millisecond
+	concurrentPushes   = 4
+)
+
+type roomHint struct {
+	kind string
+	at   time.Time
+}
+
+type broadcast struct {
+	roomHint
+	sender *collaborationSocket // nil for HTTP changes or a batch with multiple senders
+}
+
+// Under live.Mutex. Small rooms respond immediately. For busy rooms use a
+// fixed window, never reset it on input: continuous typing must not starve a
+// reader. Batch only invalidations, never share an authorized response.
 func (r *room) notify(sender *collaborationSocket, event string) {
-	for s := range r.sockets {
-		if s == sender || (s.guest && event == "presence") {
-			continue
+	if len(r.sockets) == 0 {
+		return
+	}
+	if r.batch != nil {
+		if sender != r.batch.sender {
+			r.batch.sender = nil
 		}
 		if event == "changed" {
-			select {
-			case <-s.pending:
-			default:
+			r.batch.kind = event
+		}
+		r.batch.at = time.Now()
+		return
+	}
+	b := broadcast{roomHint{event, time.Now()}, sender}
+	if len(r.sockets) < broadcastThreshold {
+		r.dispatch(b)
+		return
+	}
+	r.batch = &b
+	time.AfterFunc(broadcastWindow, func() {
+		live.Lock()
+		defer live.Unlock()
+		if r.batch == &b {
+			r.batch = nil
+			r.dispatch(b)
+		}
+	})
+}
+
+// One slot per tab. A pending delta also carries presence; preserve its
+// priority and the newest timestamp when a cursor arrives during a backlog.
+func (r *room) dispatch(b broadcast) {
+	for s := range r.sockets {
+		if s == b.sender || (s.guest && b.kind == "presence") {
+			continue
+		}
+		hint := b.roomHint
+		select {
+		case prev := <-s.pending:
+			if prev.kind == "changed" {
+				hint.kind = "changed"
 			}
+		default:
 		}
 		select {
-		case s.pending <- event:
+		case s.pending <- hint:
 		default:
 		}
 	}
@@ -76,6 +144,7 @@ func (s *collaborationSocket) leave() {
 	delete(r.sockets, s)
 	if len(r.sockets) == 0 {
 		r.recent = nil
+		r.batch = nil
 	}
 	// A reconnect or HTTP fallback may already own this tab's cursor.
 	if r.peers[s.participant].socket == s {
@@ -137,12 +206,13 @@ func (c *request) collaborate() {
 	} else {
 		conn.SetReadLimit(48 << 20)
 	}
-	s := &collaborationSocket{conn: conn, doc: doc, pending: make(chan string, 1),
-		participant: participant{uid: c.uid}, guest: c.auth != nil && c.uid == ""}
+	s := &collaborationSocket{conn: conn, doc: doc, pending: make(chan roomHint, 1),
+		participant: participant{uid: c.uid}, inherited: f.library != "", guest: c.auth != nil && c.uid == ""}
 	live.Lock()
 	room := roomFor(doc)
 	room.sockets[s] = true
 	s.turns = room.turns
+	s.pushes = room.pushes
 	live.Unlock()
 	defer s.leave()
 	ctx, stop := context.WithCancel(context.Background())
@@ -262,6 +332,10 @@ func (s *collaborationSocket) exchange(ctx context.Context, a *app, r *http.Requ
 		reply.stream = c.body["stream"] == true
 		if c.body["turn"] == true && !held {
 			valid(c.syncRead)
+			// Directory calls may involve the identity provider. Resolve
+			// candidates before joining the FIFO. execute still reads the
+			// live file ACL and checks leases after any queue wait.
+			c.documentAccess(s.doc)
 			select {
 			case s.turns <- struct{}{}:
 				reply.reserved = true
@@ -269,15 +343,13 @@ func (s *collaborationSocket) exchange(ctx context.Context, a *app, r *http.Requ
 				fail(503, "协同请求超时")
 			}
 		}
-		// This authenticated exchange will include all earlier notifications.
-		if !push {
-			s.lastRead = time.Now()
-			select {
-			case <-s.pending:
-			default:
-			}
-		}
+		// Only a successful exchange supersedes earlier notifications.
+		// Record the start, not the end: a commit can race the ACL query.
+		started := time.Now()
 		c.execute(frame.URL.Path)
+		if reply.status == http.StatusOK {
+			s.lastRead = started
+		}
 	})
 	reply.WriteByte('}')
 	return reply
@@ -289,40 +361,75 @@ func (s *collaborationSocket) write(ctx context.Context, data []byte) bool {
 	return s.conn.Write(sendCtx, websocket.MessageText, data) == nil
 }
 
-// Coalesce bursts. Generate a read with no user-supplied cursor or edits.
-// If authorization or the delta lookup fails, send only a hint and let the
-// regular request path handle expiry, retries and draft recovery.
+// Acquire a room slot only for the query. In particular, a tab waiting
+// for its turn or blocked on a network write must not stall other readers.
+// Return with mu held and (for changes) one slot reserved.
+func (s *collaborationSocket) lockHint(ctx context.Context, hint roomHint) bool {
+	if hint.kind != "changed" {
+		s.mu.Lock()
+		return true
+	}
+	for {
+		select {
+		case s.pushes <- struct{}{}:
+		case <-ctx.Done():
+			return false
+		}
+		if s.mu.TryLock() {
+			return true
+		}
+		<-s.pushes
+		s.mu.Lock()
+		covered := s.lastRead.After(hint.at)
+		s.mu.Unlock()
+		if covered {
+			return false
+		}
+	}
+}
+
+// Generate a read with no user-supplied cursor or edits. If authorization or
+// the delta lookup fails, send only a hint. Never send another user's reply.
+func (s *collaborationSocket) notification(ctx context.Context, a *app, r *http.Request, kind string, hint roomHint) []byte {
+	if hint.kind == "changed" {
+		defer func() { <-s.pushes }()
+	}
+	if s.lastRead.After(hint.at) || ctx.Err() != nil {
+		return nil
+	}
+	if hint.kind == "changed" && s.stream {
+		poll := M{"version": s.version, "sync": true, "client": s.client}
+		if kind == "md" {
+			poll = M{"version": s.version, "updates": []M{}, "cursor": M{"clientID": s.client}}
+		}
+		reply := s.exchange(ctx, a, r, kind, []byte(encode(poll)), true, false)
+		if reply.status == http.StatusOK {
+			s.version = reply.next
+			return reply.Bytes()
+		}
+	}
+	return []byte(encode(M{"type": hint.kind}))
+}
+
 func (s *collaborationSocket) hints(ctx context.Context, a *app, r *http.Request, kind string) {
 	for {
 		select {
-		case event := <-s.pending:
-			since := time.Now()
-			s.mu.Lock()
-			if s.lastRead.After(since) {
-				s.mu.Unlock()
+		case hint := <-s.pending:
+			if !s.lockHint(ctx, hint) {
 				continue
 			}
-			data := []byte(encode(M{"type": event}))
-			if event == "changed" && s.stream && ctx.Err() == nil {
-				poll := M{"version": s.version, "sync": true, "client": s.client}
-				if kind == "md" {
-					poll = M{"version": s.version, "updates": []M{}, "cursor": M{"clientID": s.client}}
-				}
-				reply := s.exchange(ctx, a, r, kind, []byte(encode(poll)), true, false)
-				if reply.status == 200 {
-					data = reply.Bytes()
-					s.version = reply.next
-				}
-			}
-			ok := s.write(ctx, data)
+			data := s.notification(ctx, a, r, kind, hint)
+			ok := data == nil || s.write(ctx, data)
 			s.mu.Unlock()
 			if !ok {
 				return
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(60 * time.Millisecond):
+			if data != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(60 * time.Millisecond):
+				}
 			}
 		case <-ctx.Done():
 			return

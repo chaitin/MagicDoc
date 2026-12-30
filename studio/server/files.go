@@ -141,23 +141,40 @@ func (c *request) files(key, kind string) []*file {
 	if key == "" {
 		c.listAccess()
 	}
-	q := `SELECT f.id,f.file_key,f.kind,f.name,f.icon,coalesce(f.storage_name,''),f.version,f.created,f.updated_at,f.node,coalesce(f.deleted_at,0),coalesce(f.owner_id,''),coalesce(u.display_name,''),coalesce(f.creator_id,''),coalesce(author.display_name,''),coalesce(f.library_id,''),coalesce(o.issuer,''),
- COALESCE((SELECT min(role) FROM effective_grants WHERE file_key=f.file_key AND principal=ANY($1)),''),EXISTS(SELECT FROM knowledge_managers WHERE node=f.library_id AND principal=$4),
+	const columns = `SELECT f.id,f.file_key,f.kind,f.name,f.icon,coalesce(f.storage_name,''),f.version,f.created,f.updated_at,f.node,coalesce(f.deleted_at,0),coalesce(f.owner_id,''),coalesce(u.display_name,''),coalesce(f.creator_id,''),coalesce(author.display_name,''),`
+	const grants = `coalesce(f.library_id,''),coalesce(o.issuer,''),
+ COALESCE((SELECT min(role) FROM effective_grants WHERE file_key=f.file_key AND principal=ANY($1)),''),EXISTS(SELECT FROM knowledge_managers WHERE node=f.library_id AND principal=$2),`
+	const policyColumns = `
  f.kind IN ('rich','md') AND EXISTS(SELECT 1 FROM document_attachments a JOIN files d ON d.id=a.doc_id WHERE a.doc_id=f.id AND NOT a.is_image AND strpos(d.content,'/studio/api/documents/'||f.id||'/attachments/'||a.id)>0),
  coalesce(p.scope,'private'),coalesce(p.token,''),coalesce(p.password_hash,''),coalesce(p.expires,0),coalesce(p.reshare,false),coalesce(p.requests,true),coalesce(p.copy_level,'viewer'),coalesce(p.download_level,'viewer'),coalesce(p.print_level,'viewer'),coalesce(p.revision,0),
  CASE WHEN f.deleted_at IS NULL THEN '' ELSE coalesce((
    SELECT w.display_name FROM activity a LEFT JOIN workspace_users w ON w.id=a.actor
    WHERE a.resource=f.id AND a.event_type='document.trashed' ORDER BY a.event_id DESC LIMIT 1
  ),'') END, coalesce((SELECT edit_key FROM office_objects WHERE doc=f.id AND slot='current'),'')
- FROM file_scope f LEFT JOIN workspace_users author ON author.id=f.creator_id LEFT JOIN workspace_users u ON u.id=f.owner_id LEFT JOIN oidc_users o ON o.user_id=u.id LEFT JOIN policies p ON p.file_key=f.file_key
+ FROM `
+	const joins = ` f LEFT JOIN workspace_users author ON author.id=f.creator_id LEFT JOIN workspace_users u ON u.id=f.owner_id LEFT JOIN oidc_users o ON o.user_id=u.id LEFT JOIN policies p ON p.file_key=f.file_key`
+	const scope = `
  WHERE NOT EXISTS(SELECT FROM hidden_nodes WHERE node=f.node)
- AND NOT EXISTS(SELECT FROM space_nodes WHERE node=f.node AND NOT(principal=ANY($1)))
- AND ($2='' OR f.id=$2) AND ($3='' OR f.kind=$3)
- AND ($2<>'' OR f.owner_id IS NULL OR f.owner_id=$4 OR f.file_key IN
+ AND NOT EXISTS(SELECT FROM space_nodes WHERE node=f.node AND NOT(principal=ANY($1)))`
+	q := columns + grants + policyColumns + "file_scope" + joins + scope
+	args := []any{c.principals(), c.uid}
+	if key != "" {
+		// Keep the point lookup indexable even with a generic prepared plan.
+		// The list-only grant scan is unnecessary for individual files.
+		q += " AND f.id=$3"
+		args = append(args, key)
+		if kind != "" {
+			q += " AND f.kind=$4"
+			args = append(args, kind)
+		}
+	} else {
+		q += ` AND ($3='' OR f.kind=$3) AND (f.owner_id IS NULL OR f.owner_id=$2 OR f.file_key IN
  (SELECT file_key FROM effective_grants WHERE principal=ANY($1)))
  ORDER BY f.updated_at DESC`
+		args = append(args, kind)
+	}
 	result := []*file{}
-	c.each(q, func(r *sql.Rows) {
+	scan := func(r *sql.Rows) {
 		f := new(file)
 		check(r.Scan(&f.id, &f.key, &f.kind, &f.name, &f.icon, &f.storage, &f.version, &f.created, &f.updated, &f.node, &f.deleted, &f.owner, &f.ownerName, &f.creatorID, &f.creator, &f.library, &f.issuer, &f.role, &f.libraryAdmin, &f.hasAttachments, &f.Scope, &f.token, &f.hash, &f.Expires, &f.Reshare, &f.Requests, &f.Copy, &f.Download, &f.Print, &f.Revision, &f.deletedBy, &f.officeKey))
 		f.Protected = f.hash != ""
@@ -173,13 +190,36 @@ func (c *request) files(key, kind string) []*file {
 		if key != "" || f.role != "" {
 			result = append(result, f)
 		}
-	}, c.principals(), key, kind, c.uid)
+	}
+	// Every inherited grant, hidden folder and space starts at a folder_owners
+	// row. Prove its absence in the same statement as each direct ACL lookup.
+	// A move into a library immediately falls through to the ancestor query.
+	if c.socket != nil && !c.socket.inherited && key == c.socket.doc && kind == "" {
+		const direct = `'',coalesce(o.issuer,''),
+ COALESCE((SELECT min(role) FROM file_grants WHERE file_key=f.file_key AND principal=ANY($1)),''),false,`
+		c.each(columns+direct+policyColumns+"files"+joins+`
+ WHERE f.id=$2 AND NOT EXISTS(SELECT FROM folder_owners WHERE node=f.node)`, scan, c.principals(), key)
+		if len(result) != 0 {
+			return result
+		}
+		c.socket.inherited = true
+	}
+	if c.socket != nil && key == c.socket.doc && kind == "" {
+		const role = `coalesce(f.library_id,''),coalesce(o.issuer,''),
+ COALESCE((SELECT min(role) FROM grants WHERE principal=ANY($3)),''),
+ EXISTS(SELECT FROM managers WHERE principal=$2),`
+		c.each(documentScope+columns+role+policyColumns+"scoped"+joins+`
+ WHERE NOT EXISTS(SELECT FROM path JOIN folder_trash USING(node))
+ AND NOT EXISTS(SELECT FROM spaces WHERE NOT(principal=ANY($3)))`, scan, key, c.uid, c.principals())
+	} else {
+		c.each(q, scan, args...)
+	}
 	return result
 }
 func (c *request) file(key string, trash bool) *file {
 	valid(docID.MatchString(key))
 	c.documentAccess(key)
-	if c.post && !c.syncRead {
+	if c.post && !c.syncRead && c.lockedDoc != key {
 		// Serialize ACL checks with writes, but allow simultaneous read-only polling.
 		mode := "UPDATE"
 		meta, _ := c.body["meta"].(M)

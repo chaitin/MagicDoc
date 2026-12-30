@@ -165,11 +165,13 @@ sh deploy/import-workspace.sh "$backup/workspace.sqlite3"
 
 ### 测试服务端
 
+在仓库根目录运行 `sh scripts/test-collaboration.sh`，可用临时 PostgreSQL 和独立 Chrome 会话复测协同编辑、权限、图片及 Office 保存回调。依赖、自动化范围和真机复测步骤见[协同编辑回归](../docs/qa/collaboration.md)。
+
 在 studio/server 下运行 `go test ./...` 和 `go vet ./...`。用独立的 PostgreSQL 测试库设置 DB_HOST、DB_PORT、DB_USER、DB_PWD 和 STUDIO_TEST_DATABASE 后运行 `go test -race -count=1 ./...`，会写入测试账号及文档。OIDC、群组和消息接口使用本地模拟主站。没有配置测试库时跳过数据库集成用例。
 
 在仓库根目录运行 `node --test scripts/check-collaboration-scheduler.mjs studio/src/collaboration/conflicts.test.mjs` 验证调度时序。构建工作台并配置隔离测试库后，在 `studio/server` 运行 `STUDIO_BROWSER_TEST=1 go test -tags nodynamic -count=1 -run 'TestCollaboration|TestMarkdownBatchConflict|TestPresence' .`。浏览器场景需要本机 Chrome 和 Playwright，覆盖双用户协同、输入法、确认丢失、HTTP 回退、重连和权限降级。独立部署的匿名测试环境可另外运行 `scripts/check-markdown-presence.cjs` 检查光标与选区。
 
-在上述隔离测试环境中运行 `STUDIO_LOAD_USERS=10 go test -tags nodynamic -count=1 -v -run '^TestCollaborationLoad$' .` 可复测 2 至 20 个独立 Chrome 会话。每人编辑独立的一行，预热后每 500 毫秒输入一个字符，共 12 轮。测试每 25 毫秒采样一次正文 DOM，输出本地和其他会话可见延迟的 P50、P95 和最大值（毫秒），并检查各端正文和重新打开的结果。
+在上述隔离测试环境中运行 `STUDIO_LOAD_USERS=10 go test -tags nodynamic -count=1 -v -run '^TestCollaborationLoad$' .` 可复测 2 至 50 人并发。20 人及以内默认每人一个 Chrome 会话，超过 20 人默认使用 4 个 Chrome 会话和其余独立 WebSocket 客户端，混合模式需按[压测说明](../docs/qa/collaboration.md#并发压测)安装 `ws`。默认直接授权给用户，加上环境变量 `STUDIO_LOAD_LIBRARY=1` 也可以测试知识库继承权限。每人编辑独立的一行，预热后每 500 毫秒输入一个字符，共 12 轮。测试每 25 毫秒采样一次正文 DOM，输出本地和其他会话可见延迟的 P50、P95 和最大值（毫秒），并检查各端正文和重新打开的结果。
 
 ### 会话失效
 

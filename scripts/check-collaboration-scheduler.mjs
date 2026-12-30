@@ -11,16 +11,22 @@ async function setup(t, shared = false) {
     await new Promise(resolve => setImmediate(resolve));
   };
   const messages = [], received = [], states = [];
-  let edits = 0, ack = 0, send = async () => ({shared});
+  // Remote edits advance the wire version without confirming local edits.
+  let edits = 0, ack = 0, version = 0, send = async () => ({shared});
   const scheduler = scheduleSync({
     status:value=>states.push(value),
     wait:async()=>{}, connected:()=>true, pollDelay:()=>6000,
     dirty:()=>edits !== ack,
     disconnected:()=>{},
     conflict:()=>states.push('conflict'),
-    request:write=>({version:ack, through:write ? edits : ack, write}),
+    request:write=>({version, through:write ? edits : ack, write}),
     exchange:async body=>{ messages.push(body); return await send(body) ?? {}; },
-    receive:(_,body)=>{ ack=body.through; received.push(body); return {}; },
+    receive:(result,body)=>{
+      version = result.version ?? version + Number(body.write);
+      ack = result.ack ?? body.through;
+      received.push(body);
+      return {remote:result.remote, behind:result.behind};
+    },
   });
   t.after(scheduler.stop);
   await advance(0);
@@ -41,9 +47,53 @@ test('cursor updates and incoming pushes do not flush a partial word or delay it
   scheduler.wake('changed');
   await advance(0);
   await advance(79);
-  assert.deepEqual(messages.map(m=>m.write),[false,false]);
+  assert.deepEqual(messages.map(m=>m.write),[false]); // Only the explicit change hint requires a read.
   await advance(1);
   assert.deepEqual(messages.at(-1),{version:0,through:2,write:true});
+});
+
+test('a pending write carries cursor updates without a separate presence read', async t=>{
+  const {scheduler,edit,advance,messages}=await setup(t);
+  await advance(180);
+  edit();
+  scheduler.cursor();
+  scheduler.wake('presence');
+  await advance(79);
+  assert.deepEqual(messages,[]);
+  await advance(1);
+  await advance(500);
+  assert.deepEqual(messages,[{version:0,through:1,write:true}]);
+});
+
+test('a push during a poll is either covered or applied from its confirmed base', async t=>{
+  const {scheduler,advance,messages,respond,received}=await setup(t);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  for (const [from,version] of [[0,1],[2,3]]) {
+    scheduler.wake('changed');
+    await advance(0);
+    scheduler.wake({from,body:{version}});
+    release({version:from || 1});
+    await advance(0);
+    await advance(0);
+  }
+  assert.equal(messages.length,2);
+  assert.deepEqual(received.map(m=>m.version),[0,1,2]);
+});
+
+test('an overlapping reconnect still forces a read even if a push is covered', async t=>{
+  const {scheduler,advance,messages,respond}=await setup(t);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  scheduler.wake('changed');
+  await advance(0);
+  scheduler.wake();
+  scheduler.wake({from:0,body:{version:1}});
+  respond(async()=>({version:1}));
+  release({version:1});
+  await advance(0);
+  await advance(0);
+  assert.deepEqual(messages.map(m=>m.version),[0,1]);
 });
 
 test('continuous input gets a bounded wait, followed by a fresh trailing batch', async t=>{
@@ -95,6 +145,138 @@ test('composition defers both remote dispatch and local writes until commit',asy
   await advance(0);
   await advance(0);
   assert.deepEqual(received.map(m=>m.write),[false,true]);
+});
+
+test('a second composition can start before a queued remote reply resumes', async t=>{
+  const {scheduler,edit,advance,respond,received,messages}=await setup(t);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  scheduler.wake('changed');
+  await advance(0);
+  scheduler.composition(true);
+  edit();
+  release({version:3,remote:true});
+  await advance(100);
+  scheduler.composition(false);
+  scheduler.composition(true); // Same task, before the promise continuation.
+  edit();
+  await advance(1000);
+  assert.deepEqual(received,[]);
+  assert.equal(messages.length,1);
+  respond(async()=>({version:4}));
+  scheduler.composition(false);
+  await advance(0);
+  await advance(0);
+  assert.deepEqual(received,[messages[0],{version:3,through:2,write:true}]);
+});
+
+test('a turn that expires during composition is reacquired before building a write', async t=>{
+  const {scheduler,edit,advance,respond,received,messages}=await setup(t,true);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  edit();
+  await advance(80);
+  assert.equal(messages[0].turn,true);
+  scheduler.composition(true);
+  edit();
+  scheduler.wake({from:1,body:{version:2,remote:true}});
+  release({version:1,remote:true,shared:true});
+  await advance(500);
+  assert.deepEqual(received,[]);
+  assert.equal(messages.length,1);
+  respond(async body=>body.turn ? {version:2,remote:true,shared:true} : {version:3});
+  scheduler.composition(false);
+  await advance(0);
+  assert.deepEqual(messages[1],messages[0]);
+  assert.deepEqual(messages[2],{version:2,through:2,write:true});
+  assert.equal(received.length,2);
+});
+
+test('a stale write after composition rebases instead of confirming the unsent text', async t=>{
+  const {scheduler,edit,advance,respond,messages,states}=await setup(t);
+  scheduler.composition(true);
+  edit();
+  scheduler.wake({from:0,body:{version:1,remote:true}});
+  await advance(200);
+  assert.deepEqual(messages,[]);
+  // The write deadline passed during IME. The server returns the other
+  // author's edits and no acknowledgement for our stale snapshot.
+  respond(async()=>({version:1,remote:true,ack:0}));
+  scheduler.composition(false);
+  await advance(0);
+  assert.deepEqual(messages,[{version:0,through:1,write:true}]);
+  assert.equal(states.at(-1),'正在保存');
+  respond(async()=>({version:2}));
+  await advance(0);
+  assert.deepEqual(messages[1],{version:1,through:1,write:true});
+  assert.equal(states.at(-1),'已保存');
+});
+
+test('an offline retry drains edits made during composition after the original ACK', async t=>{
+  const {scheduler,edit,advance,respond,received,messages,states}=await setup(t,true);
+  respond(async()=>{throw Error('lost ACK');});
+  edit();
+  assert.equal(await scheduler.flush(),false);
+  scheduler.composition(true);
+  edit();
+  scheduler.wake({from:0,body:{version:1}});
+  assert.equal(await scheduler.flush(),false);
+  await advance(2500);
+  assert.equal(messages.length,1);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  scheduler.composition(false);
+  await advance(0);
+  assert.equal(messages[1],messages[0]);
+  const saved=scheduler.flush();
+  scheduler.composition(true);
+  edit();
+  release({version:1,shared:true});
+  await advance(500);
+  assert.deepEqual(received,[]);
+  assert.equal(messages.length,2);
+  respond(async()=>({version:2}));
+  scheduler.composition(false);
+  await advance(0);
+  await advance(0);
+  assert.deepEqual(messages[2],{version:1,through:3,write:true});
+  assert.equal(await saved,true);
+  assert.equal(states.at(-1),'已保存');
+});
+
+test('a clean flush reads and stop discards its late reply', async t=>{
+  const {scheduler,advance,respond,received,messages}=await setup(t);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  assert.equal(await scheduler.flush(),true);
+  await advance(0);
+  assert.deepEqual(messages,[{version:0,through:0,write:false}]);
+  scheduler.stop();
+  release({version:1,remote:true});
+  scheduler.wake('changed');
+  await advance(10000);
+  assert.deepEqual(received,[]);
+  assert.equal(messages.length,1);
+  assert.equal(await scheduler.flush(),false);
+});
+
+test('stop releases all save waiters even with an ACK held by the IME', async t=>{
+  const {scheduler,edit,advance,respond,received,messages}=await setup(t);
+  let release;
+  respond(()=>new Promise(resolve=>{release=resolve;}));
+  edit();
+  const done=scheduler.flush();
+  assert.equal(scheduler.flush(),done);
+  await advance(0);
+  scheduler.composition(true);
+  release({version:1});
+  await advance(0);
+  scheduler.stop();
+  assert.equal(await done,false);
+  scheduler.composition(false);
+  await advance(10000);
+  assert.deepEqual(received,[]);
+  assert.equal(messages.length,1);
 });
 
 test('access revoked stops retries and leaves the draft unconfirmed',async t=>{
