@@ -5,10 +5,8 @@ cd "$(dirname "$0")/.."
 umask 077
 touch .env
 chmod 600 .env
-for key in MAGICDOC_DB_PASSWORD MAGICDOC_AMQP_PASSWORD MAGICDOC_REDIS_PASSWORD; do
-    if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" .env; then
-        value=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-        [ "${#value}" -eq 64 ]
-        printf '\n%s=%s\n' "$key" "$value" >> .env
-    fi
-done
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?MAGICDOC_DB_PASSWORD[[:space:]]*=' .env; then
+    value=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+    [ "${#value}" -eq 64 ]
+    printf '\nMAGICDOC_DB_PASSWORD=%s\n' "$value" >> .env
+fi

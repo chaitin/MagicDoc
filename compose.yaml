@@ -31,6 +31,9 @@ services:
       EXAMPLE_ENABLED: "true"
       JWT_ENABLED: "true"
       ALLOW_PRIVATE_IP_ADDRESS: "true"
+    configs:
+      - source: redis_defaults_${MAGICDOC_EMBEDDED_REDIS:-0}
+        target: /etc/default/redis-server
     volumes:
       - ${MAGICDOC_STORAGE_VOLUME:-storage}:/var/lib/magicdoc
       - data:/var/www/euro-office/Data
@@ -59,3 +62,11 @@ volumes:
   data:
   state:
   examples:
+
+# The pinned image runs "service redis-server start". Its SysV script sources
+# this file before launching Redis. Keep the image default ulimit when enabled.
+configs:
+  redis_defaults_0:
+    content: 'if [ "$$1" = start ]; then exit 0; fi'
+  redis_defaults_1:
+    content: 'ULIMIT=65536'

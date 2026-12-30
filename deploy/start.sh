@@ -1,6 +1,20 @@
 #!/bin/sh
 # Install the matching frontend overlay before the official image starts its services.
 set -eu
+# The upstream entrypoint interprets localhost as a request to start its own
+# PostgreSQL. Never let an external deployment silently create a local database.
+case "${DB_HOST:-}" in
+    localhost|127.*|::1|'[::1]')
+        echo 'Use a PostgreSQL host reachable from the editor container, not its loopback address.' >&2
+        exit 1 ;;
+esac
+case "${DB_PORT:-5432}" in
+    *[!0-9]*) echo 'Invalid PostgreSQL port' >&2; exit 1 ;;
+esac
+if ! [ "${DB_PORT:-5432}" -ge 1 ] || ! [ "${DB_PORT:-5432}" -le 65535 ]; then
+    echo 'Invalid PostgreSQL port' >&2
+    exit 1
+fi
 if [ -n "${MAGICDOC_OIDC_ISSUER:-}" ] && [ -z "${MAGICDOC_OIDC_CLIENT_SECRET_FILE:-}" ]; then
     echo "OIDC issuer configured. Include deploy/compose.oidc.yaml when starting MagicDoc." >&2
     exit 1

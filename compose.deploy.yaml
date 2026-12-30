@@ -8,8 +8,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 1m
     ports:
@@ -38,20 +36,25 @@ services:
       DB_NAME: magicdoc
       DB_USER: magicdoc
       DB_PWD: ${MAGICDOC_DB_PASSWORD:?Run sh deploy/init-env.sh first}
-      AMQP_HOST: rabbitmq
-      AMQP_USER: magicdoc
-      AMQP_PWD: ${MAGICDOC_AMQP_PASSWORD:?Run sh deploy/init-env.sh first}
-      AMQP_VHOST: magicdoc
-      REDIS_SERVER_HOST: redis
-      REDIS_SERVER_PASS: ${MAGICDOC_REDIS_PASSWORD:?Run sh deploy/init-env.sh first}
+      # Use the official image's broker. Keep the node name stable across recreates.
+      AMQP_HOST: localhost
+      RABBITMQ_NODENAME: rabbit@localhost
+      RABBITMQ_NODE_IP_ADDRESS: 127.0.0.1
+      ERL_EPMD_ADDRESS: 127.0.0.1
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-kernel inet_dist_use_interface {127,0,0,1}"
+      REDIS_SERVER_HOST: localhost
       EXAMPLE_ENABLED: "true"
       JWT_ENABLED: "true"
       ALLOW_PRIVATE_IP_ADDRESS: "true"
+    configs:
+      - source: redis_defaults_${MAGICDOC_EMBEDDED_REDIS:-0}
+        target: /etc/default/redis-server
     volumes:
       - ./deploy/start.sh:/opt/magicdoc-start.sh:ro
       - ./magicdoc-assets:/opt/magicdoc-assets:ro
       - ${MAGICDOC_STORAGE_VOLUME:-storage}:/var/lib/magicdoc
       - data:/var/www/euro-office/Data
+      - editor_mq:/var/lib/rabbitmq
       - state:/var/lib/euro-office/documentserver
       - documents:/var/lib/euro-office/documentserver-example/files
     healthcheck:
@@ -77,43 +80,18 @@ services:
       timeout: 5s
       retries: 20
 
-  rabbitmq:
-    container_name: ${MAGICDOC_CONTAINER_PREFIX:-md}-mq
-    image: rabbitmq:4.4.2-alpine
-    hostname: rabbitmq
-    restart: unless-stopped
-    environment:
-      RABBITMQ_DEFAULT_USER: magicdoc
-      RABBITMQ_DEFAULT_PASS: ${MAGICDOC_AMQP_PASSWORD:?Run sh deploy/init-env.sh first}
-      RABBITMQ_DEFAULT_VHOST: magicdoc
-    volumes:
-      - amqpdata:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
-      interval: 10s
-      timeout: 10s
-      retries: 20
-
-  redis:
-    container_name: ${MAGICDOC_CONTAINER_PREFIX:-md}-redis
-    image: redis:7.4.12-alpine
-    restart: unless-stopped
-    environment:
-      REDISCLI_AUTH: ${MAGICDOC_REDIS_PASSWORD:?Run sh deploy/init-env.sh first}
-    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${MAGICDOC_REDIS_PASSWORD:?Run sh deploy/init-env.sh first}"]
-    volumes:
-      - redisdata:/data
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
 volumes:
   storage:
   data:
   state:
   documents:
   pgdata:
-  amqpdata:
-  redisdata:
+  editor_mq:
+
+# The pinned image runs "service redis-server start". Its SysV script sources
+# this file before launching Redis. Keep the image default ulimit when enabled.
+configs:
+  redis_defaults_0:
+    content: 'if [ "$$1" = start ]; then exit 0; fi'
+  redis_defaults_1:
+    content: 'ULIMIT=65536'

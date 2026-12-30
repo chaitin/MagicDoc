@@ -1,0 +1,14 @@
+# Append to compose.deploy.yaml to use an existing PostgreSQL instance.
+services:
+  postgres: !reset null
+  editor:
+    depends_on:
+      postgres: !reset null
+    environment:
+      DB_HOST: ${MAGICDOC_DB_HOST:?Set the external PostgreSQL hostname or IP}
+      DB_PORT: "${MAGICDOC_DB_PORT:-5432}"
+      DB_NAME: ${MAGICDOC_DB_NAME:-magicdoc}
+      DB_USER: ${MAGICDOC_DB_USER:-magicdoc}
+
+volumes:
+  pgdata: !reset null

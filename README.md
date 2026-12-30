@@ -52,14 +52,12 @@ docker compose up -d --wait
 
 ## 用 Docker Compose 部署到服务器
 
-服务器需要 Docker Engine 和 Compose v2。[服务器配置](compose.deploy.yaml)默认启动四个服务，仅工作台端口映射到宿主机。编辑器内置 Nginx，已有 WAF 或反向代理可直接回源，无需额外网关。
+服务器需要 Docker Engine 和 Compose v2.24.4 或更高版本。[服务器配置](compose.deploy.yaml)默认启动两个服务，仅工作台端口映射到宿主机。编辑器内置 Nginx，已有 WAF 或反向代理可直接回源，无需额外网关。
 
 | 服务 | 默认容器名 | 启动后的镜像标签 |
 |---|---|---|
 | editor | `md-editor` | `magicdoc/editor:9.3.8` |
 | postgres | `md-pg` | `postgres:16.16-alpine` |
-| rabbitmq | `md-mq` | `rabbitmq:4.4.2-alpine` |
-| redis | `md-redis` | `redis:7.4.12-alpine` |
 
 [部署脚本](deploy/compose.sh)在启动前按 [上游版本文件](editor/upstream.env) 中的摘要获取 Euro-Office 官方镜像，给它添加本地标签，并在已有标签指向其他镜像时中止。无需构建或从远端拉取 `magicdoc/editor`。直接运行 `docker compose -f compose.deploy.yaml` 仍使用官方摘要，部分 Docker 版本会显示镜像 ID。
 
@@ -67,9 +65,18 @@ docker compose up -d --wait
 
 Office 原文件与历史版本、在线文档的附件、图片和缩略图默认使用 `storage` 持久卷，可切换到 S3 兼容存储。升级已有环境前请阅读[存储配置、迁移和备份说明](docs/storage.md)。
 
-PostgreSQL 的独立 `studio` schema 保存工作台内容、身份、权限和协作记录，DocumentServer 继续使用原有表，RabbitMQ 传递任务。Redis 以单独服务提供，并写入编辑器的连接配置。当前官方单节点版本默认使用内存保存在线协作状态，启动 Redis 本身不会把这些状态迁入 Redis。MagicDoc 的工作台、文档接口、桌面编辑器和中文字体以独立应用文件装载。[部署配置](compose.deploy.yaml)
+PostgreSQL 的独立 `studio` schema 保存工作台内容、身份、权限和协作记录。DocumentServer 继续使用原有表。官方镜像内置的 RabbitMQ 在 editor 容器内传递 Office 转换任务，使用独立的 `editor_mq` 卷和固定节点名 `rabbit@localhost`。AMQP 和节点通信端口只监听容器内的回环地址。
+
+默认不启动 Redis。单节点 DocumentServer 使用 `editorDataMemory` 保存在线成员和锁，Studio 的在线文档和 Markdown 协同使用进程内的房间与 PostgreSQL。Compose 通过镜像内的 `/etc/default/redis-server` 跳过 Redis 自启动。如需恢复镜像内置 Redis，在 `.env` 设置 `MAGICDOC_EMBEDDED_REDIS=1` 后重建 editor。该设置只控制进程启动，不会切换协同存储。升级旧部署时可用旧配置停止独立的 redis 服务，保留 `redisdata` 卷及原密码用于回滚。
 
 **旧版升级**：原工作台如有 SQLite 数据，请先按照[迁移步骤](studio/README.md#迁移旧工作台)备份和导入。检测到未导入的旧库时 Go 服务会停止启动，防止误用空库。
+
+**从独立 RabbitMQ 升级**
+
+1. 暂停新的 Office 请求并等待已打开的会话完成保存。在原部署目录用旧配置执行 `sh deploy/compose.sh exec rabbitmq rabbitmqctl list_queues -p magicdoc name messages_ready messages_unacknowledged`，确认各队列的两项计数均为零。
+2. 使用旧配置依次执行 `sh deploy/compose.sh stop editor` 和 `sh deploy/compose.sh stop rabbitmq`。保留旧配置、`amqpdata` 卷和 `MAGICDOC_AMQP_PASSWORD` 用于回滚。内置 RabbitMQ 和旧版独立实例版本不同，不要复用旧队列卷。
+3. 使用相同项目名按下方步骤启动新版本，用一份新上传的 Office 文件验证转换和预览。旧的 RabbitMQ 容器可能显示为已停止的孤立容器。
+4. 如需回滚，先暂停 Office 请求，在 editor 容器中执行 `runuser -u rabbitmq -- rabbitmqctl list_queues -p / name messages_ready messages_unacknowledged` 检查内置队列。排空队列后停止 editor，再恢复旧版部署文件和服务。
 
 **使用完整部署包**：将部署包解压到服务器，在包含 `compose.deploy.yaml` 的目录运行：
 
@@ -78,7 +85,7 @@ sh deploy/init-env.sh
 sh deploy/compose.sh up -d --wait
 ```
 
-包内已包含 `deploy/` 和预编译的 `magicdoc-assets/`。初始化脚本在本机 `.env` 中生成三个随机密码，重复执行会保留已有值。保存该文件以供重建及恢复使用。就绪后 `sh deploy/compose.sh ps` 应显示四个健康服务。
+包内已包含 `deploy/` 和预编译的 `magicdoc-assets/`。初始化脚本在本机 `.env` 中为配套 PostgreSQL 生成随机密码，重复执行会保留已有值。保存该文件以供重建及恢复使用。就绪后 `sh deploy/compose.sh ps` 应显示两个健康服务。
 
 **从项目源码部署**：在完整 Git 克隆的根目录运行：
 
@@ -89,9 +96,52 @@ sh deploy/compose.sh -f deploy/compose.source.yaml up -d --wait
 
 首次启动时，`prepare-go` 使用官方 `golang:1.25-bookworm` 镜像构建 amd64 和 arm64 的 Go 服务，`prepare` 使用 Docker 官方 `node:24-bookworm` 镜像从当前已提交的 HEAD 编译资源，完成后退出。服务器需要能下载 Docker 镜像和构建依赖。再次运行会复用相同提交的编译结果。更新代码后，运行 `sh deploy/compose.sh -f deploy/compose.source.yaml up -d --force-recreate --wait` 以启用新版本。编译完成后可运行 `sh scripts/package-deploy.sh /tmp/magicdoc-deploy.tar.gz` 生成可上传到服务器的完整包。编译产物保存在部署目录的 `magicdoc-assets/`，更新基础镜像时需同步核对 `editor/upstream.env` 和 Compose 中的摘要。
 
-若从旧版单容器部署迁移，保留原卷并先备份数据。三个外部服务使用新的数据卷；需要保留原有后台状态时，应先将 PostgreSQL 的数据库导出、恢复到新实例，并处理未完成的队列任务。
+若从旧版单容器部署迁移，保留原卷并先备份数据。配套 PostgreSQL 使用新的数据卷；需要保留原有后台状态时，应先将 PostgreSQL 的数据库导出、恢复到新实例，并处理未完成的队列任务。
 
-**访问服务**：默认入口是 [服务器本机的工作台](http://127.0.0.1:8084/studio/)。要让内网用户访问，可在部署目录的 `.env` 写入服务器实际的内网 IP 和端口，再执行启动命令：
+### 连接已有 PostgreSQL（可选）
+
+可复用主站的 PostgreSQL 实例。请给 MagicDoc 单独创建数据库和登录角色。DocumentServer 会在 `public` 中创建表和函数，Studio 在 `studio` 中创建表。不要填主站业务库名。以下示例在 PostgreSQL 16 上用有建库权限的账号执行，应用账号无需超级用户权限。
+
+```sql
+CREATE ROLE magicdoc LOGIN;
+CREATE DATABASE magicdoc OWNER magicdoc;
+```
+
+用 psql 的 `\password magicdoc` 给新角色设置密码。确认它能在该库创建 schema 并在 `public` 创建表和函数。将以下设置写入部署目录下权限为 600 的 `.env`，密码使用实际数据库密码。若已运行初始化脚本，替换原有的 `MAGICDOC_DB_PASSWORD` 行。
+
+```dotenv
+MAGICDOC_DB_HOST=pg.internal
+MAGICDOC_DB_PORT=5432
+MAGICDOC_DB_NAME=magicdoc
+MAGICDOC_DB_USER=magicdoc
+MAGICDOC_DB_PASSWORD='替换为实际密码'
+```
+
+使用 [外部数据库覆盖文件](deploy/compose.external-db.yaml) 启动。该文件移除配套 postgres 服务、启动依赖和 `pgdata` 卷定义。仅设置主机名不会启用外部模式。部署包仅启动 editor，源码部署另外运行一次性编译任务。
+
+```sh
+# 已打包的部署
+sh deploy/compose.sh -f deploy/compose.external-db.yaml up -d --wait
+
+# 从源码部署
+sh deploy/compose.sh -f deploy/compose.source.yaml -f deploy/compose.external-db.yaml up -d --wait
+```
+
+- 主机名或 IP 必须能从 editor 容器访问。不要使用 `localhost` 或 `127.0.0.1`。示例适用于可信内网，Studio 默认使用非 TLS 数据库连接。
+- 如果主站数据库在另一个 Compose 网络中，可创建如下 `db-network.yaml`，将 `main_default` 换为实际网络名，在启动命令的 `up` 前追加 `-f db-network.yaml`。使用该网络内唯一的数据库服务名或别名作为 `MAGICDOC_DB_HOST`。
+- 后续管理、升级和叠加 OIDC 等配置时保留相同的 `-f` 参数。旧工作台导入命令支持 `sh deploy/import-workspace.sh /path/to/workspace.sqlite3 -f deploy/compose.external-db.yaml`。
+- 已有数据不会自动迁移。切换前暂停写入并备份，使用 `pg_dump` 和 `pg_restore` 将原库完整迁入空目标库，包含 `public` 和 `studio`。保留原存储卷或 S3 设置，在恢复访问前核对历史文档、附件及 Office 预览。旧的 postgres 容器需用原配置单独停止，保留数据卷供回滚。
+
+```yaml
+networks:
+  default:
+    external: true
+    name: main_default
+```
+
+### 访问服务
+
+默认入口是 [服务器本机的工作台](http://127.0.0.1:8084/studio/)。要让内网用户访问，可在部署目录的 `.env` 写入服务器实际的内网 IP 和端口，再执行启动命令：
 
 ```dotenv
 MAGICDOC_BIND=192.168.1.20

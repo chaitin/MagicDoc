@@ -80,6 +80,8 @@ sh deploy/compose.sh exec -T -u ds editor /usr/local/bin/magicdoc-studio storage
 
 4. 确认未迁移的 Office 文档数为零，当前和历史文件均指向目标后端。抽查原件下载、多人编辑后重新打开、图片、文档副本和 Word 导出，验证后再恢复访问。第二次运行命令不应再移动已迁移的引用。
 
+使用[外部 PostgreSQL](../README.md#连接已有-postgresql可选) 时，管理命令保留 `-f deploy/compose.external-db.yaml`，下方 SQL 直接在 MagicDoc 的目标库执行。
+
 ```sh
 sh deploy/compose.sh exec -T postgres psql -U magicdoc -d magicdoc -c "
 SELECT count(*) AS office_not_migrated FROM studio.files f
