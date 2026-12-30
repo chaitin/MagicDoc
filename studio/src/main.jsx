@@ -165,7 +165,7 @@ function Workspace({ notify }) {
     }
   };
 
-  const act = async (runner, focusTitle = false, openEdit = false) => {
+  const act = async (runner, focusTitle = false) => {
     if (busy || (node && !current)) return;
     // Reserve the tab during the click, before the server returns the file ID.
     const tab = window.open('about:blank', '_blank');
@@ -175,7 +175,6 @@ function Workspace({ notify }) {
     try {
       const key = await runner(current?.id);
       const target = new URL(fileURL(key), location.href);
-      if (openEdit && key.startsWith('office:')) target.searchParams.set('mode', 'edit');
       if (tab && !tab.closed) {
         if (focusTitle) tab.sessionStorage.setItem('magicdoc.new-title', key);
         tab.location.replace(target.href);
@@ -435,7 +434,6 @@ function Workspace({ notify }) {
                 act(
                   targetNode => create(tile, targetNode),
                   tile[1] === 'rich' && tile[2] === 'blank',
-                  tile[1] !== 'rich' && tile[1] !== 'md',
                 )
               }
               onOpenCreateFolder={() => setDialog({ parent: current.id })}

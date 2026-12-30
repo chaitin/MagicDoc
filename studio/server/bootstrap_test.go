@@ -39,10 +39,11 @@ func (b browser) bootstrap(key string, status int, headers map[string]string) M 
 
 func TestOfficeMode(t *testing.T) {
 	for _, tc := range []struct{ ext, role, requested, want string }{
-		{".xlsx", "editor", "", "edit"}, {".docx", "admin", "", "edit"},
-		{".pptx", "legacy", "", "edit"}, {".docx", "owner", "review", "review"},
+		{".xlsx", "editor", "", "view"}, {".docx", "admin", "", "view"},
+		{".pptx", "legacy", "", "view"}, {".docx", "owner", "review", "view"},
 		{".xlsx", "editor", "review", "view"}, {".docx", "viewer", "review", "view"},
-		{".pdf", "owner", "", "view"}, {".vsdx", "owner", "", "view"},
+		{".docx", "owner", "edit", "view"}, {".xlsx", "owner", "edit", "view"}, {".pptx", "admin", "edit", "view"},
+		{".pdf", "owner", "", "view"}, {".pdf", "owner", "edit", "edit"}, {".vsdx", "owner", "", "view"},
 		{".docx", "viewer", "edit", "view"}, {".docx", "owner", "view", "view"},
 	} {
 		f := file{storage: id() + tc.ext, role: tc.role}
@@ -77,19 +78,19 @@ func checkOfficeBootstrap(t *testing.T, owner, reader browser, ownerID, readerID
 		return exists
 	}
 
-	wantMode, title, signingKey := "view", storage, secret
+	title, signingKey := storage, secret
 	calls := 0
 	original := officeClient
 	defer func() { officeClient = original }()
 	officeClient = &http.Client{Transport: editorTransport(func(r *http.Request) (*http.Response, error) {
 		calls++
 		q := r.URL.Query()
-		if r.URL.Host != "127.0.0.1:3000" || r.URL.Path != "/editor" || q.Get("mode") != wantMode ||
+		if r.URL.Host != "127.0.0.1:3000" || r.URL.Path != "/editor" || q.Get("mode") != "view" ||
 			q.Get("fileName") != storage || r.Header.Get("X-Forwarded-For") != bucket || r.Header.Get("Cookie") != "" {
 			t.Fatal("unexpected editor request")
 		}
 		doc := M{"title": title, "permissions": M{"edit": true, "copy": true, "download": true, "print": false}}
-		editor := M{"mode": "edit", "user": M{"id": "local"}}
+		editor := M{"mode": "edit", "callbackUrl": "test-save", "user": M{"id": "local"}}
 		claims := jwt.MapClaims{"document": doc, "editorConfig": editor, "exp": time.Now().Unix() + 60}
 		signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(signingKey))
 		check(err)
@@ -115,7 +116,6 @@ func checkOfficeBootstrap(t *testing.T, owner, reader browser, ownerID, readerID
 		t.Fatal("incorrect viewer permissions or identity")
 	}
 	owner.bootstrap(key+"?mode=view", 200, nil)
-	wantMode = ""
 	for _, mismatch := range []bool{true, false} {
 		title, signingKey = storage, token()
 		if mismatch {
@@ -127,24 +127,27 @@ func checkOfficeBootstrap(t *testing.T, owner, reader browser, ownerID, readerID
 		}
 	}
 	title, signingKey = storage, secret
-	office = obj(owner.bootstrap(key, 200, nil)["office"])
-	if office["mode"] != "edit" || draft() {
-		t.Fatal("editing did not close the draft")
+	for _, suffix := range []string{"", "?mode=edit", "?mode=review"} {
+		office = obj(owner.bootstrap(key+suffix, 200, nil)["office"])
+		verified = signedClaims(str(obj(office["config"])["token"]), []byte(secret))
+		if office["mode"] != "view" || !draft() {
+			t.Fatal("preview changed the draft")
+		}
+		assertOfficePreview(t, M(verified))
 	}
-	// Opening the canonical address must apply organization rights to the
-	// signed editor config too, even for a member with an explicit view grant.
 	share := "/personal/share/office:" + key
 	policy := obj(owner.api(share, nil, 200)["policy"])
 	policy["scope"] = "orgEdit"
 	owner.api(share, M{"action": "settings", "policy": policy}, 200)
 	office = obj(reader.bootstrap(key, 200, nil)["office"])
 	verified = signedClaims(str(obj(office["config"])["token"]), []byte(secret))
-	if office["mode"] != "edit" || obj(obj(verified["document"])["permissions"])["edit"] != true ||
+	assertOfficePreview(t, M(verified))
+	if office["mode"] != "view" ||
 		obj(obj(verified["editorConfig"])["user"])["id"] != readerID {
-		t.Fatal("organization editor missing signed Office rights")
+		t.Fatal("incorrect preview for organization editor")
 	}
-	html := owner.send("/native?fileName="+storage+"&lang=zh", nil, 200).Body.String()
-	if !strings.Contains(html, `"id":"`+ownerID+`"`) || !strings.HasSuffix(html, "};") {
+	html := owner.send("/native?fileName="+storage+"&lang=zh&mode=edit", nil, 200).Body.String()
+	if strings.Contains(html, "test-save") || !strings.Contains(html, `"mode":"view"`) || !strings.Contains(html, `"id":"`+ownerID+`"`) || !strings.HasSuffix(html, "};") {
 		t.Fatal("legacy editor config rewrite failed")
 	}
 	_, err = db.Exec("UPDATE files SET owner_id=NULL WHERE id=$1", key)
@@ -152,7 +155,30 @@ func checkOfficeBootstrap(t *testing.T, owner, reader browser, ownerID, readerID
 	local := browser{t: t, a: &app{db: db}}
 	local.bootstrap(key, 404, nil)
 	reply := local.bootstrap(key, 200, map[string]string{"X-MagicDoc-Office-Client": bucket})
+	assertOfficePreview(t, obj(obj(reply["office"])["config"]))
+	r := httptest.NewRequest("GET", "/native?fileName="+storage+"&mode=edit", nil)
+	r.Header.Set("X-Forwarded-For", bucket)
+	w := httptest.NewRecorder()
+	local.a.ServeHTTP(w, r)
+	html = w.Body.String()
+	if strings.Contains(html, "test-save") || !strings.Contains(html, `"mode":"view"`) {
+		t.Fatal("standalone native preview bypass")
+	}
 	if obj(reply["session"])["enabled"] != false || obj(obj(obj(obj(reply["office"])["config"])["editorConfig"])["user"])["id"] != "local" {
 		t.Fatal("standalone user changed")
+	}
+}
+
+func assertOfficePreview(t *testing.T, cfg M) {
+	t.Helper()
+	editor := obj(cfg["editorConfig"])
+	if editor["mode"] != "view" || editor["callbackUrl"] != nil || editor["coEditing"] != nil {
+		t.Fatal("preview issued an editing configuration")
+	}
+	perms := obj(obj(cfg["document"])["permissions"])
+	for _, k := range []string{"edit", "comment", "review", "fillForms", "modifyContentControl", "modifyFilter", "protect"} {
+		if perms[k] != false {
+			t.Errorf("preview permission %s was not disabled", k)
+		}
 	}
 }

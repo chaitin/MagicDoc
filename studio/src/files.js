@@ -13,13 +13,8 @@ export const onlineTiles = [
   ['在线文档','rich','blank','无标题文档'],
   ['Markdown','md','blank','空白 Markdown'],
 ];
-export const officeTiles = [
-  ['Office 文档','docx','blank','无标题文档'],
-  ['Office 表格','xlsx','blank','无标题表格'],
-  ['Office 幻灯片','pptx','blank','空白演示'],
-];
 export const templateTiles = [
-  ['会议纪要','rich','meeting','会议纪要'],['项目简报','rich','brief','项目简报'],['任务清单','xlsx','tasks','任务清单'],['预算表','xlsx','budget','预算表'],
+  ['会议纪要','rich','meeting','会议纪要'],['项目简报','rich','brief','项目简报'],
 ];
 const fileMetaKey = () => account ? 'yunpage.files.v1.' + account.id : 'yunpage.files.v1';
 const fileMetaChanged = 'magicdoc:file-meta-changed';
@@ -93,7 +88,7 @@ export async function resolveDocument(id,signal){
  if(!response.ok)throw Error('暂时无法打开文档');
  return response.json();
 }
-export const nativeURL=(name,mode='edit')=>'/example/editor?'+new URLSearchParams({fileName:name,lang:'zh',...(['view','review'].includes(mode)?{mode}:{})});
+export const nativeURL=(name,mode='view')=>'/example/editor?'+new URLSearchParams({fileName:name,lang:'zh',...(['view','review'].includes(mode)?{mode}:{})});
 async function officeAPI(id='',body,signal){
  const r=await workspaceFetch('/studio/api/office/'+id,{signal,cache:'no-store',...(body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});
  const data=await r.json();
@@ -164,11 +159,8 @@ export async function upload(blob,name,node){
 export async function create([,kind,template,title],node) {
  if(kind==='rich' && template==='blank')return newDocument(undefined,undefined,undefined,node);
  if(kind==='md')return upload(new Blob(),title+'.md',node);
- const extension=kind==='rich'?'docx':kind;
- const source=template==='blank'?({xlsx:'grid',pptx:'presentation'}[kind]||'blank'):template;
- const response=await fetch(`/studio/templates/${source}.${extension}`);
+ if(kind!=='rich')throw Error('请通过上传文件导入 Office 文档');
+ const response=await fetch(`/studio/templates/${template}.docx`);
  if(!response.ok)throw Error('无法读取模板');
- const blob=await response.blob();
- const name=title+'.'+extension;
- return kind==='rich'?importDocument(new File([blob],name),node):upload(blob,name,node);
+ return importDocument(new File([await response.blob()],title+'.docx'),node);
 }

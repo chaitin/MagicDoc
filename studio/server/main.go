@@ -432,7 +432,7 @@ func (c *request) resolveDocument(key string, bootstrap bool) M {
 		fail(403, "你没有访问此文档的权限")
 	}
 	result := M{"kind": f.kind, "rights": f.rights()}
-	if f.needsPassword && mode == "edit" {
+	if f.needsPassword && !officePreviewOnly(f.storage) && mode == "edit" {
 		result["unlockEdit"] = true
 	}
 	if c.post || c.r.Header.Get("X-MagicDoc-Initial") != "1" {

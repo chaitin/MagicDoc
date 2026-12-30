@@ -86,7 +86,7 @@ func (c *request) share(key string) M {
 		if f.Scope == "public" && f.active() {
 			result["token"] = f.token
 		}
-		if f.needsPassword && f.Scope == "orgEdit" {
+		if f.needsPassword && !officePreviewOnly(f.storage) && f.Scope == "orgEdit" {
 			result["unlockEdit"] = true
 		}
 		return result

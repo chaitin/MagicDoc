@@ -91,13 +91,20 @@ func (c *request) editor() any {
 	var f *file
 	bucket := c.r.Header.Get("X-Forwarded-For")
 	if c.auth == nil {
+		if officePreviewOnly(q.Get("fileName")) {
+			allow(len(q["fileName"]) == 1)
+			f = &file{storage: q.Get("fileName")}
+		}
 		c.legacyOnly(q.Get("fileName"))
 	} else {
 		f = c.nativeFile(q)
 		found(f.officeKey == "")
-		allow(f.editable() || q.Get("mode") == "view")
+		allow(officePreviewOnly(f.storage) || f.editable() || q.Get("mode") == "view")
 		bucket = c.officeBucket(f.storage)
 		found(bucket != "")
+	}
+	if f != nil && officePreviewOnly(f.storage) {
+		q.Set("mode", "view")
 	}
 	data := c.editorHTML(c.r.Context(), q, bucket)
 	if f != nil {
@@ -115,26 +122,28 @@ func (c *request) closeDraft(f *file, mode string) {
 	}
 }
 
-// Only extensions accepted by storageRE can reach the Office editor.
+// Office originals remain read-only regardless of the user's file management
+// rights. PDF keeps its explicit edit mode. Visio is always a preview.
+func officePreviewOnly(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".docx", ".xlsx", ".pptx":
+		return true
+	}
+	return false
+}
+
 func (f *file) officeMode(requested string) string {
-	if !f.editable() {
-		return "view"
-	}
-	ext := filepath.Ext(f.storage)
-	if requested == "edit" || requested == "" && (ext == ".docx" || ext == ".xlsx" || ext == ".pptx") {
+	if filepath.Ext(f.storage) == ".pdf" && requested == "edit" && f.editable() {
 		return "edit"
-	}
-	if requested == "review" && ext == ".docx" {
-		return "review"
 	}
 	return "view"
 }
 
 func (c *request) bootstrapOffice(f *file, bucket, requested string) M {
-	mode := f.officeMode(requested)
 	if f.officeKey != "" {
-		return c.storedOfficeConfig(f, mode)
+		return c.storedOfficeConfig(f, requested)
 	}
+	mode := f.officeMode(requested)
 	q := url.Values{"fileName": {f.storage}, "lang": {"zh"}}
 	if mode != "edit" {
 		q.Set("mode", mode)
@@ -186,26 +195,28 @@ func (c *request) restrictConfig(data []byte, f *file) (M, int, int) {
 	claims := signedClaims(str(cfg["token"]), key)
 	doc, editor := obj(claims["document"]), obj(claims["editorConfig"])
 	allow(doc["title"] == f.storage)
-	if c.auth == nil {
-		// Standalone installations retain the original example user and signed config.
-		return cfg, start, end
-	}
 	perm := obj(doc["permissions"])
-	for _, k := range []string{"copy", "download", "print"} {
-		perm[k] = f.rights()[k] == true && perm[k] != false
+	if c.auth != nil {
+		rights := f.rights()
+		for _, k := range []string{"copy", "download", "print"} {
+			perm[k] = rights[k] == true && perm[k] != false
+		}
+		name, uid := c.name, c.uid
+		if uid == "" {
+			name = "访客"
+			uid = "guest-" + id()
+		}
+		editor["user"] = M{"id": uid, "name": name, "image": c.avatar}
 	}
-	if !f.editable() {
+	if officePreviewOnly(f.storage) || !f.editable() {
 		for _, k := range []string{"edit", "review", "comment", "fillForms", "modifyContentControl", "protect", "modifyFilter"} {
 			perm[k] = false
 		}
+		doc["permissions"] = perm
 		editor["mode"] = "view"
+		delete(editor, "callbackUrl")
+		delete(editor, "coEditing")
 	}
-	name, uid := c.name, c.uid
-	if uid == "" {
-		name = "访客"
-		uid = "guest-" + id()
-	}
-	editor["user"] = M{"id": uid, "name": name, "image": c.avatar}
 	cfg["document"] = doc
 	cfg["editorConfig"] = editor
 	value, e := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)

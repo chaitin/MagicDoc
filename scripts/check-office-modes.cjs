@@ -24,6 +24,12 @@ async function run() {
         events.push('session');
         return route.fulfill({ json: session });
       }
+      if (path === '/studio/api/knowledge/') {
+        return route.fulfill({ json: { nodes: [{ id, name: '测试目录', role: 'owner' }], files: {} } });
+      }
+      if (['/studio/api/office/', '/studio/api/rich/', '/studio/api/'].includes(path)) {
+        return route.fulfill({ json: [] });
+      }
       if (path === '/studio/api/links/' + id) {
         if (scenario === 'denied') return route.fulfill({ json: { requested: false } });
         assert.equal(req.postDataJSON().token, 'test');
@@ -40,8 +46,7 @@ async function run() {
         } else assert.equal(req.headers()['x-magicdoc-share'], undefined);
         if (scenario === 'legacy') return route.fulfill({ status: 404 });
         if (scenario === 'denied') return route.fulfill({ status: 403 });
-        const query = url.searchParams.get('mode');
-        const mode = role === 'viewer' || ['pdf', 'vsdx'].includes(ext) ? 'view' : query || 'edit';
+        const mode = 'view';
         const config = { document: { title: file.storageName }, editorConfig: { mode } };
         return route.fulfill({ json: { session, resolved: { kind: 'office', initial: file }, office: { config, mode } } });
       }
@@ -55,6 +60,7 @@ async function run() {
         if (scenario === 'broken') return route.abort();
         return route.fulfill({ contentType: 'text/javascript', body: `
           window.DocsAPI = { DocEditor: function(id, config) {
+            if (config.events.onRequestEditRights) throw Error('unexpected edit request handler');
             const frame = document.createElement('iframe');
             frame.name = 'frameEditor';
             frame.src = '/mock-office?mode=' + config.editorConfig.mode;
@@ -76,43 +82,47 @@ async function run() {
       if (path.startsWith('/studio/api/') || path.startsWith('/studio/auth/')) return route.fulfill({ json: {} });
       return route.continue();
     });
+    for (const suffix of ['', '?knowledge=' + id]) {
+      await page.goto(new URL('/studio/' + suffix, base).href);
+      await page.locator('.newbtn').click();
+      const menu = page.locator('.new-panel');
+      await menu.getByText('上传文件', { exact: true }).waitFor();
+      assert.equal(await menu.getByText('在线文档', { exact: true }).count(), 1);
+      assert.equal(await menu.getByText('Markdown', { exact: true }).count(), 1);
+      assert.equal(await menu.getByText(/Office|表格|幻灯片/).count(), 0);
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser'), menu.getByText('上传文件', { exact: true }).click(),
+      ]);
+      const accepted = (await chooser.element().getAttribute('accept')).split(',');
+      for (const format of ['.docx', '.xlsx', '.pptx']) assert(accepted.includes(format));
+      await chooser.setFiles([]);
+    }
+    console.log('PASS workspace and folder creation menus and upload formats');
     async function expectMode(mode) {
       const src = await page.locator('.editor-host > iframe[name="frameEditor"]').getAttribute('src');
       assert.equal(new URL(src, base).searchParams.get('mode'), mode, role + ' ' + ext);
       assert(!events.includes('legacy'));
     }
     for (ext of ['docx', 'xlsx', 'pptx']) {
-      for (role of ['owner', 'admin', 'legacy', 'editor']) {
-        events = [];
-        await page.goto(doc.href + '?from=test');
-        await expectMode('edit');
-        assert.deepEqual(events, ['bootstrap', 'api']);
+      for (role of ['owner', 'admin', 'legacy', 'editor', 'viewer']) {
+        for (const suffix of ['', '?mode=edit', '?mode=review']) {
+          events = [];
+          await page.goto(doc.href + suffix);
+          await expectMode('view');
+          assert.deepEqual(events, ['bootstrap', 'api']);
+          assert.equal(await page.locator('.doc-edit-btn').count(), 0);
+        }
       }
-      await page.getByRole('button', { name: '退出编辑' }).click();
-      await page.waitForURL(doc.href + '?from=test&mode=view');
-      await expectMode('view');
       await page.reload();
       await expectMode('view');
-      await page.locator('.doc-edit-btn').click();
-      await page.waitForURL(doc.href + '?from=test&mode=edit');
-      await expectMode('edit');
-      role = 'viewer';
-      for (const suffix of ['', '?mode=edit', '?mode=review']) {
-        await page.goto(doc.href + suffix);
-        await expectMode('view');
-        assert.equal(await page.locator('.doc-edit-btn').count(), 0);
-      }
-      console.log('PASS default, preview, reload, edit and viewer', ext);
+      console.log('PASS preview for all roles, old edit/review links and reload', ext);
     }
-    role = 'editor';
-    ext = 'docx';
-    await page.goto(doc.href + '?mode=review');
-    await expectMode('review');
+    role = 'viewer';
     for (ext of ['pdf', 'vsdx']) {
       await page.goto(doc.href);
       await expectMode('view');
     }
-    console.log('PASS Word review, PDF and Visio preview');
+    console.log('PASS PDF and Visio preview');
     ext = 'xlsx';
     role = 'viewer';
     events = [];

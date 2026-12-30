@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { copyOfficeFile, extOf, fileNode, fileURL, getOfficeFile, officeBlob } from './files';
+import { copyOfficeFile, fileNode, fileURL, getOfficeFile, officeBlob } from './files';
 import { reportActivity, trackDraft } from './session';
 
 function navigateMode(next) {
@@ -194,7 +194,6 @@ export function useOfficeBridge({
     try {
       const key = await copyOfficeFile({ name, id }, await fileNode(fileKey));
       const target = new URL(fileURL(key), location.href);
-      if (extOf(name) !== 'pdf') target.searchParams.set('mode', 'edit');
       location.assign(target);
     } catch (e) {
       notify(e.message);

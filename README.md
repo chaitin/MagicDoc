@@ -1,6 +1,6 @@
 # 即应文档 · MagicDoc
 
-即应文档是基于 Euro-Office 的中文协作文档应用。用户可以在工作台新建文字文档、电子表格和演示文稿，或上传已有文件。桌面端为文字、表格、演示、PDF 和 Visio 提供定制界面；排版、公式计算、协同编辑和文件转换由 DocumentServer 提供。
+即应文档支持新建和协同编辑在线文档、Markdown。工作台可上传并只读预览 Word、Excel 和 PowerPoint 原件，也可将 Word 转换为可编辑的在线文档。Office 预览由 Euro-Office DocumentServer 提供。
 
 ## 项目结构
 

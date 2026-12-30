@@ -89,23 +89,24 @@ func checkManagedOffice(t *testing.T, owner, reader browser, readerID string) {
 	cfg := config(owner)
 	key := str(obj(cfg["document"])["key"])
 	source := str(obj(cfg["document"])["url"])
-	callback := str(obj(cfg["editorConfig"])["callbackUrl"])
-	// Upgrading a reader must join the existing editing generation under
-	// their own identity. A later downgrade must not issue another save URL.
-	setRole := func(role string) M {
+	assertOfficePreview(t, cfg)
+	for _, role := range []string{"editor", "viewer"} {
 		owner.api("/personal/share/office:"+doc, M{"action": "grant", "ids": []string{readerID}, "role": role}, 200)
-		return config(reader)
+		joined := config(reader)
+		assertOfficePreview(t, joined)
+		if obj(joined["document"])["key"] != key || obj(obj(joined["editorConfig"])["user"])["id"] != readerID {
+			t.Fatal("preview changed document identity or user")
+		}
 	}
-	joined := setRole("editor")
-	ed := obj(joined["editorConfig"])
-	if obj(joined["document"])["key"] != key || obj(ed["user"])["id"] != readerID ||
-		ed["mode"] != "edit" || obj(ed["coEditing"])["mode"] != "fast" || ed["callbackUrl"] != callback {
-		t.Fatal("second Office editor did not join the same generation with its own identity")
+	for _, suffix := range []string{"?mode=edit", "?mode=review"} {
+		reply := obj(owner.bootstrap(doc+suffix, 200, nil)["office"])
+		if reply["mode"] != "view" {
+			t.Fatal("mode override")
+		}
+		assertOfficePreview(t, M(signedClaims(str(obj(reply["config"])["token"]), dsSecret("browser"))))
 	}
-	readonly := setRole("viewer")
-	if obj(readonly["editorConfig"])["callbackUrl"] != nil || obj(obj(readonly["document"])["permissions"])["edit"] != false {
-		t.Fatal("downgraded editor received write access on reopen")
-	}
+	// Sessions started before the preview-only rollout can still finish saving.
+	callback := internalOfficeURL(doc, key, "save")
 	internal := func(method, url string, body M, bearer string, status int) []byte {
 		t.Helper()
 		r := httptest.NewRequest(method, url, bytes.NewBufferString(encode(body)))

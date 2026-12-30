@@ -22,7 +22,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { Action, Dropdown, Glyph, MenuSeparator, Popup } from '../ui';
-import { extOf, formats, officeTiles, onlineTiles, showTemplates, templateTiles } from '../files';
+import { extOf, formats, onlineTiles, showTemplates, templateTiles } from '../files';
 import { formatTimestamp } from '../utils';
 
 const FILE_TYPES = [['全部类型', '全部类型'], ...Object.entries(formats).map(([key, [label]]) => [key, label])];
@@ -172,9 +172,6 @@ export function FileTable({
     <>
       <div className="new-group" role="group" aria-label="在线文件">
         {onlineTiles.map(renderCreateAction)}
-      </div>
-      <div className="new-group" role="group" aria-label="Office 文件">
-        {officeTiles.map(renderCreateAction)}
       </div>
       {current && (
         <div className="new-group" role="group" aria-label="文件夹">

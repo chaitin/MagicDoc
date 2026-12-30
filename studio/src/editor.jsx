@@ -64,11 +64,9 @@ function OfficeEditor({ file: { id, name, storageName, managedOffice, updatedAt,
   const slides = SLIDE_EXTS.has(ext);
   const canCopy = !guest && allowed.copy && allowed.download && COPYABLE_EXTS.has(ext);
   const queryMode = new URLSearchParams(location.search).get('mode');
-  const canEdit = ['owner', 'admin', 'editor', 'legacy'].includes(role);
-  const defaultEdit = queryMode === null && (word || sheet || slides);
-  let mode = 'view';
-  if (canEdit && (defaultEdit || queryMode === 'edit')) mode = 'edit';
-  if (canEdit && word && queryMode === 'review') mode = 'review';
+  // Office originals are previews even for owners and old edit/review links.
+  const canEdit = extOf(storageName) === 'pdf' && ['owner', 'admin', 'editor', 'legacy'].includes(role);
+  const mode = canEdit && queryMode === 'edit' ? 'edit' : 'view';
   const container = useRef(null);
   const [legacy, setLegacy] = useState(false);
   const [fresh, setFresh] = useState(null);

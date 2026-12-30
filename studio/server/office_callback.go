@@ -28,21 +28,14 @@ func internalOfficeURL(doc, key, op string) string {
 	return "http://127.0.0.1:3017" + path + "?signature=" + officeCapability(path)
 }
 
-func (c *request) storedOfficeConfig(f *file, mode string) M {
-	requested := mode
+func (c *request) storedOfficeConfig(f *file, requested string) M {
+	mode := f.officeMode(requested)
 	ext := strings.TrimPrefix(filepath.Ext(f.storage), ".")
 	typ := map[string]string{"docx": "word", "xlsx": "cell", "pptx": "slide", "pdf": "pdf", "vsdx": "diagram"}[ext]
 	found(typ != "")
-	edit := f.editable() && mode != "view" && ext != "vsdx"
+	edit := mode == "edit"
 	rights := f.rights()
 	perms := M{"edit": edit, "comment": edit, "review": edit, "fillForms": edit, "modifyContentControl": edit, "modifyFilter": edit, "protect": edit, "copy": rights["copy"], "print": rights["print"], "download": rights["download"]}
-	if mode == "review" {
-		perms["edit"] = false
-		mode = "edit"
-	}
-	if !edit {
-		mode = "view"
-	}
 	doc := M{"title": f.name, "fileType": ext, "key": f.officeKey, "url": internalOfficeURL(f.id, f.officeKey, "source"), "permissions": perms}
 	uid, name := c.uid, c.name
 	if uid == "" {
@@ -50,9 +43,9 @@ func (c *request) storedOfficeConfig(f *file, mode string) M {
 		name = "访客"
 	}
 	ed := M{"lang": "zh", "mode": mode, "user": M{"id": uid, "name": name, "image": c.avatar},
-		"coEditing":     M{"mode": "fast", "change": true},
-		"customization": M{"autosave": true, "forcesave": true, "about": false, "feedback": false, "features": M{"featuresTips": false}}}
+		"customization": M{"autosave": edit, "forcesave": edit, "about": false, "feedback": false, "features": M{"featuresTips": false}}}
 	if edit {
+		ed["coEditing"] = M{"mode": "fast", "change": true}
 		ed["callbackUrl"] = internalOfficeURL(f.id, f.officeKey, "save")
 		c.closeDraft(f, mode)
 	}
@@ -65,7 +58,7 @@ func (c *request) storedOfficeConfig(f *file, mode string) M {
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(dsSecret("browser"))
 	check(err)
 	config["token"] = signed
-	return M{"config": config, "mode": requested}
+	return M{"config": config, "mode": mode}
 }
 
 func (c *request) officeInternal() {
